@@ -138,3 +138,16 @@ def test_candidate_requirement_binds_local_wheel_bytes_and_refuses_to_overwrite(
     assert (tmp_path / "ci/python-runtime.lock").read_text().strip() in text
     with pytest.raises(FileExistsError):
         installer["candidate_requirements"](tmp_path, wheel, output)
+
+
+def test_offline_candidate_requirement_pins_name_version_and_wheel_hash(tmp_path):
+    lock_fixture(tmp_path)
+    wheel = tmp_path / "certweaver-0.1.0-py3-none-any.whl"
+    wheel.write_bytes(b"synthetic wheel")
+    output = tmp_path / "installed.lock"
+    installer["candidate_requirements"](tmp_path, wheel, output, offline_version="0.1.0")
+    assert output.read_text().splitlines()[-1] == (
+        "certweaver==0.1.0 --hash=sha256:" + hashlib.sha256(wheel.read_bytes()).hexdigest()
+    )
+    with pytest.raises(ValueError, match="exact candidate wheel name"):
+        installer["candidate_requirements"](tmp_path, wheel, output, offline_version="0.1.1")

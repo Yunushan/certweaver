@@ -1,0 +1,69 @@
+---
+# Read-only minimum checks; these do not establish CRI readiness or cgroup-driver compatibility.
+- name: Require the approved local CRI socket URI
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_cri_socket is string
+      - certweaver_kubeadm_cri_socket is match('^unix:///[A-Za-z0-9_./-]+$')
+      - "'..' not in certweaver_kubeadm_cri_socket.split('/')"
+    fail_msg: A safe approved local CRI socket URI is required.
+
+- name: Inspect the approved runtime socket
+  ansible.builtin.stat:
+    path: "{{ certweaver_kubeadm_cri_socket | regex_replace('^unix://', '') }}"
+    follow: false
+  register: certweaver_kubeadm_runtime_socket
+
+- name: Inspect each runtime socket parent without following symlinks
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: false
+  loop: "{{ certweaver_kubeadm_cri_socket | certweaver_cri_parent_paths }}"
+  register: certweaver_kubeadm_runtime_parents
+
+- name: Require root-owned non-writable runtime socket parents
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists
+      - item.stat.isdir | default(false)
+      - not (item.stat.islnk | default(true))
+      - item.stat.uid == 0
+      - item.stat.mode is match('^[0-7][0-7][0145][0145]$')
+    fail_msg: A runtime socket parent is missing, writable by non-root, or a symlink.
+  loop: "{{ certweaver_kubeadm_runtime_parents.results }}"
+
+- name: Require a root-owned CRI socket
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_runtime_socket.stat.exists
+      - certweaver_kubeadm_runtime_socket.stat.issock | default(false)
+      - not (certweaver_kubeadm_runtime_socket.stat.islnk | default(true))
+      - certweaver_kubeadm_runtime_socket.stat.uid == 0
+      - certweaver_kubeadm_runtime_socket.stat.mode is match('^[0-7][0-7][0-7][0145]$')
+    fail_msg: The approved CRI socket is missing or unsafe; runtime readiness is not established.
+
+- name: Inspect IPv4 forwarding
+  ansible.builtin.command:
+    argv: [sysctl, -n, net.ipv4.ip_forward]
+  register: certweaver_kubeadm_ip_forward
+  changed_when: false
+  check_mode: false
+
+- name: Require IPv4 forwarding without changing it
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_ip_forward.stdout | trim == '1'
+    fail_msg: IPv4 forwarding is disabled; prepare the host before kubeadm provisioning.
+
+- name: Inspect the unified cgroup mount
+  ansible.builtin.command:
+    argv: [stat, -f, -c, '%T', /sys/fs/cgroup]
+  register: certweaver_kubeadm_cgroup_mount
+  changed_when: false
+  check_mode: false
+
+- name: Require the initial profile's cgroup v2 mount
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_cgroup_mount.stdout | trim == 'cgroup2fs'
+    fail_msg: The initial kubeadm profile requires a unified cgroup v2 mount.

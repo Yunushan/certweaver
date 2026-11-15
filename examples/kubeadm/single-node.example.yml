@@ -1,0 +1,13 @@
+# Documentation fixture only. Replace the reserved address and CNI artifact inputs.
+kubernetesVersion: v1.34.0
+nodes:
+  - {name: kubeadm-01, address: 192.0.2.11, role: control-plane, os: rocky-10, sshUser: rocky}
+allowControlPlaneWorkloads: true
+podCIDR: 10.244.0.0/16
+serviceCIDR: 10.96.0.0/16
+loadBalancer: {type: none, endpoint: 192.0.2.11, port: 6443}
+criSocket: unix:///run/containerd/containerd.sock
+cni:
+  type: custom
+  manifest: /replace/with/verified-cni-manifest.yaml
+  sha256: '0000000000000000000000000000000000000000000000000000000000000000'

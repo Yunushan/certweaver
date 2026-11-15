@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import runpy
 import stat
@@ -30,12 +31,32 @@ def test_nested_release_contents_are_expanded_without_execution(tmp_path):
     expected = destination / "fixture.tar.gz.contents/nested.whl.contents/fixture.pem"
     assert expected.read_bytes() == b"scanner fixture only"
     assert report["filesAndDirectories"] == 3
+    assert report["files"]["fixture.tar.gz.contents/nested.whl.contents/fixture.pem"] == {
+        "sha256": hashlib.sha256(expected.read_bytes()).hexdigest(),
+        "bytes": len(expected.read_bytes()),
+    }
     assert report["status"] == "EXPANDED_FOR_SCANNING_NOT_APPROVED"
     with pytest.raises(FileExistsError):
         expand_release(source, destination)
 
 
-@pytest.mark.parametrize("name", ["../outside", "/absolute", "C:/drive", "..\\outside"])
+def test_expansion_replay_selects_only_the_original_scan_inputs(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "payload.json").write_bytes(b"payload")
+    original = expand_release(source, tmp_path / "original")
+    (source / "SHA256SUMS").write_bytes(b"created after scanning")
+    replay = expand_release(source, tmp_path / "replay", source_names={"payload.json"})
+    assert original["files"] == replay["files"]
+    assert original["expandedBytes"] == replay["expandedBytes"]
+    with pytest.raises(ValueError, match="missing an expected"):
+        expand_release(source, tmp_path / "missing", source_names={"absent.json"})
+
+
+@pytest.mark.parametrize("name", [
+    "../outside", "/absolute", "C:/drive", "..\\outside", "nested/NUL.txt",
+    "COM1", "nested/end. ", "nested/file?.txt",
+])
 @pytest.mark.parametrize("kind", ["zip", "tar"])
 def test_archive_members_cannot_escape_inspection(tmp_path, name, kind):
     source = tmp_path / "source"

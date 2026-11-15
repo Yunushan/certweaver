@@ -8,9 +8,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
-import marshal
 import os
 import subprocess
 import sys
@@ -19,18 +17,8 @@ from pathlib import Path
 
 
 def verified_asset_files(assets: Path, names: set[str]) -> dict[str, Path]:
-    """Allow only listed resources and bytecode demonstrably compiled from them.
-
-    pip normally compiles Python Ansible filters/helpers when installing a wheel.
-    Do not ignore arbitrary cache files: compare every derived code object to
-    a fresh compilation of its listed source, including the installed filename.
-    """
+    """Allow only the explicitly listed resources in a no-bytecode installation."""
     expected = {name: assets / name for name in names}
-    compiled = {
-        Path(importlib.util.cache_from_source(str(path))).relative_to(assets).as_posix(): path
-        for name, path in expected.items()
-        if name.endswith(".py")
-    }
     observed = set()
     for path in assets.rglob("*"):
         if not path.is_file():
@@ -39,18 +27,7 @@ def verified_asset_files(assets: Path, names: set[str]) -> dict[str, Path]:
         if name in names:
             observed.add(name)
             continue
-        source = compiled.get(name)
-        if source is None or path.stat().st_size > 16 * 1024 * 1024:
-            raise RuntimeError("Unexpected installed deployment resource: " + name)
-        data = path.read_bytes()
-        if (
-            len(data) < 16
-            or data[:4] != importlib.util.MAGIC_NUMBER
-            or int.from_bytes(data[4:8], "little") not in {0, 1, 3}
-            or marshal.loads(data[16:])
-            != compile(source.read_bytes(), str(source), "exec", dont_inherit=True, optimize=0)
-        ):
-            raise RuntimeError("Installed deployment bytecode differs from approved source")
+        raise RuntimeError("Unexpected installed deployment resource: " + name)
     if observed != names:
         raise RuntimeError("Installed deployment resources are missing")
     return expected
@@ -77,6 +54,7 @@ def check_wheel(wheel: Path) -> None:
                 "pip",
                 "install",
                 "--no-deps",
+                "--no-compile",
                 "--disable-pip-version-check",
                 "--target",
                 str(installed),
@@ -120,6 +98,8 @@ def check_wheel(wheel: Path) -> None:
         commands = [
             ["--version"],
             ["matrix"],
+            ["kubeadm-verify-packages", "--help"],
+            ["kubeadm-provision", "verify", "--help"],
             ["score"],
             ["validate", "-c", str(config)],
             ["plan", "-c", str(config)],

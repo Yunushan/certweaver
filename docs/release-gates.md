@@ -145,12 +145,131 @@ read-only `build` job. The publisher depends on that build; no `always()` or
 allowed-failure override can substitute for successful qualification. The
 same-commit call mechanism follows [GitHub's reusable workflow contract](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows).
 
-Only the publisher receives repository publication and signing permissions.
+The publisher alone receives repository content write permission.
 SBOM generation and artifact checks run through the shared qualification
 routine with pinned CLI tools. The single candidate artifact upload happens
 after that routine succeeds. The publisher selects the build's artifact ID and uses
 the download action's hard-failure digest policy, then validates checksums and
 identity again. No release or external message was sent during local testing.
+
+### Build signed staging artifacts without publishing
+
+Once this workflow is on protected `main`, an authorized operator can
+dispatch `Release` on `main` with the full reviewed tip commit in
+`expected_commit` and the package version label in `candidate_version`
+such as `v0.1.0`. The admission job requires the event commit to match
+that exact input. The label is used for archive naming and package identity.
+Configure the approved public `RELEASE_EVIDENCE_AGE_RECIPIENT` before
+dispatch. Admission rejects a missing or malformed recipient. The staging
+build must encrypt and retain the original qualification reports before its
+candidate can reach the attestation job.
+The workflow runs the same quality, security, CodeQL and artifact checks
+as a release build.
+
+The staging attestation job runs in the `staging-provenance` environment.
+Configure and verify its independent approval and main-branch restriction
+before dispatch. The job downloads the exact qualified artifact ID, checks
+the handoff and the freshness of its qualification evidence, then signs
+all artifacts and the qualification receipt. It verifies the generated
+bundle against every subject before retaining it. Publication runs only for
+the version-tag push path.
+
+The reviewer downloads `release-candidate`, `staging-attestation`, and
+`qualification-originals-encrypted` from that run within seven days. Use the retained
+`staging-provenance.jsonl` for each subject it verifies and
+`refs/heads/main` as the approved source ref. Repository visibility governs
+access to Actions artifacts and attestation metadata. Transfer evidence to
+the approved store before expiration. Use the downloaded candidate files
+when freezing artifact SHA-256 values. Compare reproductions using the same
+source, locked runtime inputs, interpreter and platform. A changed subject
+digest requires the matching review and approval before collecting staging
+evidence.
+
+Retain the original workflow attempt response as `run-attempt.json`, the
+attempt's jobs response as `jobs.json`, and the run's artifact list as
+`artifacts.json`. Also save the original run review-history response as
+`approvals.json` from `GET /repos/OWNER/REPO/actions/runs/RUN_ID/approvals`.
+Request 100 results for the jobs and artifact lists and confirm from the
+response headers that it is complete. Save the three unmodified downloads
+as `release-candidate.zip`, `staging-attestation.zip`, and
+`qualification-originals-encrypted.zip`. Record the authenticated request
+URLs and timestamps separately. Keep credentials and signed download
+redirects out of the evidence packet.
+
+Before dispatch, have the release owner review the exact GitHub environment
+ID and allowed reviewer user IDs. For a team, record the eligible users and
+retain the membership proof. Supply a JSON policy with schema
+`certweaver.github-staging-review-policy.v1`, `repository` in owner/repo
+form, numeric `environmentId` and an array of numeric `reviewerUserIds`.
+Replay requires one matching approved environment decision from a listed
+reviewer distinct from both the original run actor and the rerun actor.
+
+Use the read-only collector after the exact reviewed attempt completes.
+Supply `GH_TOKEN` through the approved credential store with Actions read
+access, and choose a new output directory under protected operator storage.
+On Windows, use a parent whose ACL limits access to the evidence custodian.
+
+```sh
+certweaver staging-collect-github --repo OWNER/REPO \
+  --commit "$APPROVED_COMMIT" --repository-id "$REPOSITORY_ID" \
+  --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" \
+  --approval-policy /restricted/staging-review-policy.json \
+  --output /restricted/github-run
+```
+
+The collector retains the original JSON and the three ZIPs, checks the run,
+prerequisite jobs, matching approval and artifact metadata, and verifies each
+ZIP's exact size and GitHub SHA-256 digest. The collection receipt records
+the API paths and downloaded hashes. GitHub receives the token on its API
+connection. The signed storage redirect uses a separate HTTPS connection
+without the token. Keep the receipt with the originals as a custody record
+and proceed with attestation verification and independent review.
+[GitHub artifact downloads](https://docs.github.com/en/rest/actions/artifacts#download-an-artifact)
+and [Actions storage hosts](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
+
+```sh
+python scripts/check-github-staging-run.py /restricted/github-run \
+  --provenance-report /restricted/staging/staging-check.json \
+  --approval-policy /restricted/github-run/staging-review-policy.json
+```
+
+Use the JSON output from `staging-check --json --provenance-inputs ...` for that
+attempt. The replay checks the ZIP hashes and the candidate, receipt and
+attestation bundle contents without extracting. It requires the attempt's
+successful admission job, both test matrix jobs, all four installed-package
+matrix jobs, the CI summary, Security and CodeQL. The gate jobs must run
+after admission and finish before the build. The build must finish before
+signing starts, and the tagged publisher must be skipped. Each job carries
+the run and attempt IDs and a matching API URL. A partial rerun may lack
+prerequisite jobs in its attempt record. Use a fresh dispatch or rerun all
+jobs to retain a complete record for one attempt.
+
+The replay reports the verified job IDs and windows and requires each
+artifact's creation time to fall inside its producer job.
+For each assessed artifact, the qualification receipt and the checksum
+manifest, the pinned GitHub CLI must return verified Sigstore timestamps
+from an attestation for the exact run attempt. Replay checks that they fall
+between the start of the signing job and creation of the attestation download,
+at the provider's whole-second precision.
+The GitHub producer adds
+the encrypted and plaintext archives' SHA-256 values to the qualification
+receipt before it is signed. The staging verifier checks the decrypted
+archive against that receipt and the replay checks the ciphertext inside
+GitHub's ZIP against the same receipt. Review
+the authenticated response provenance, attempt-specific jobs endpoint,
+and download records. GitHub's review history is run-scoped and does not
+provide a decision timestamp or attempt binding. Retain provider records
+that establish the approval preceded the signer job in the exact attempt
+and have an independent reviewer verify those records. If the history is
+ambiguous, collect and independently reconcile the attempt-specific
+records before claiming qualification.
+[GitHub run attempts](https://docs.github.com/en/rest/actions/workflow-runs#get-a-workflow-run-attempt),
+[attempt jobs](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt),
+and [run artifacts](https://docs.github.com/en/rest/actions/artifacts#list-workflow-run-artifacts).
+
+The approved commit must contain
+the manual workflow. A newer workflow cannot retroactively issue
+same-commit provenance for an older frozen subject. [GitHub manual dispatch](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow).
 
 The `release` environment name is configured in YAML. **Its required reviewers,
 tag restrictions and other protection settings must still be configured and
@@ -168,6 +287,15 @@ archive timestamps from that commit, and verifies payload-preserving metadata
 normalization. A second build in a fresh local clone and separately provisioned
 hash-locked environment must produce identical wheel and compressed-sdist bytes.
 Both CI channels require that check before common artifact qualification.
+Both set UTC when archiving the reviewed source commit. This keeps the
+repository ZIP entry timestamps independent of the runner's local time zone.
+The qualifier downloads an exact hash-locked wheel set, then installs it
+from the wheel directory with no package index and with hashes still
+required. Syft's raw CycloneDX report stays in the private qualification
+workspace. The published SBOM uses a stable runtime component reference and
+omits the generated UUID and timestamp. The dependency edges and catalogued
+file hashes are preserved. The qualification receipt retains the actual
+observation times and hashes of the release artifacts.
 
 Both CI systems invoke the same command after creating the wheel, sdist and
 repository tar/ZIP:
@@ -183,7 +311,9 @@ exactly four fresh regular input archives. It then:
    verifies the Trivy and Syft tool pins before use.
 2. Installs the candidate wheel and resolved runtime dependencies into a new
    isolated directory, using wheels only, and records pip's installation report.
-3. Generates a CycloneDX runtime SBOM.
+3. Compares the installed environment and pip report with the exact candidate
+   wheel and all applicable runtime lock pins before generating the CycloneDX
+   SBOM. The later scan must still cover that complete installed inventory.
 4. Qualifies the actual secret scanner with clean and seeded archive controls.
 5. Expands candidate archives under bounded, protected inspection storage.
 6. Runs post-build Python vulnerability scanning with a fresh database cache
@@ -243,6 +373,56 @@ from the exported record. Raw reports remain in the restricted work directory;
 **hashes and selected facts do not replace protected retention of originals**.
 An approved original-evidence storage and retention arrangement remains required.
 
+### Retain the original qualification files
+
+The release build can encrypt the original reports to an approved native
+age X25519 recipient. Set GitHub's repository variable
+`RELEASE_EVIDENCE_AGE_RECIPIENT` to the reviewed public recipient string
+to enable the separate `qualification-originals-encrypted` artifact.
+On GitLab.com, set `CERTWEAVER_EVIDENCE_RECIPIENT` as a protected CI/CD
+variable for the protected signing job. The private identity belongs on the
+custodian's restricted system. Each CI channel retains ciphertext for
+seven days. Transfer it before expiration to the approved evidence store
+with the candidate files, signed receipt and attestation bundle. A release
+tag run with no approved recipient leaves original evidence retention pending.
+[age native recipients](https://github.com/FiloSottile/age/blob/v1.3.2/doc/age.1.ronn)
+and [GitHub artifact access](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts).
+
+The encrypted tar contains the exact report bytes, including the raw Syft
+SBOM, Trivy database metadata and scanner tool receipts. Its file allowlist
+excludes the database binary, logs, runtime files and expanded archives.
+For independent review, first authenticate the qualification receipt and
+candidate via the corresponding provenance procedure. Use a trusted
+checkout of that exact source commit to verify the decrypted tar. For example,
+from a restricted workspace with a trusted age client:
+
+```sh
+umask 077
+age --decrypt --identity /restricted/custody/identity.txt \
+  --output /restricted/review/originals.tar /restricted/intake/qualification-originals.tar.age
+python /restricted/reviewed-source/scripts/retain-release-originals.py verify \
+  /restricted/intake/dist /restricted/review/originals.tar \
+  --receipt /restricted/intake/release-evidence/qualification.json \
+  --tag "$RELEASE_TAG" --commit "$EXPECTED_COMMIT"
+```
+
+The verifier checks the exact member list and hashes without extracting the
+archive. It reproduces the normalized SBOM from the raw Syft report,
+reconciles pip, SBOM and Trivy package identities, checks the installed
+wheel hashes against the runtime lock and candidate, and examines the
+original scanner and package reports for agreement with the receipt.
+It also expands the same five candidate inputs in private temporary storage
+and checks the original expansion counts, relative file paths, sizes and
+SHA-256 digests. `SHA256SUMS` is written after scanning and is verified as
+a release artifact.
+The replay evaluates database freshness at the recorded scan time so a
+retained observation stays inspectable. Release and staging admission still
+apply freshness at the time of their decision. Record the store locator,
+custodian, receipt digest and review result in the assessment.
+Trivy's secret report records findings. Review the archive expansion and
+scanner-control observations alongside that report when evaluating scan
+coverage. [Trivy reporting semantics](https://trivy.dev/docs/latest/guide/configuration/reporting/).
+
 The repository's database freshness guard currently requires schema 2, aware
 timestamps, a download during this qualification run (five minutes of clock
 tolerance), an update age of at most 24 hours and an unexpired `NextUpdate`.
@@ -259,8 +439,11 @@ outside the publisher's checked-out verification scripts; the verification steps
 invoke those trusted scripts by their absolute workspace paths. The publisher
 verifies the artifact and policy hashes, expected
 tag/commit and current database freshness **before** creating provenance. It
-attests and verifies both release assets and the evidence record, then publishes
-only `dist/*`. An approval wait that outlives database freshness fails publication;
+attests the release assets and the evidence record, copies the bundle to
+`release-provenance.jsonl`, and verifies each attested file against that copy.
+The release includes the candidate distribution and the verified bundle.
+The derived qualification record remains in the Actions artifact.
+An approval wait that outlives database freshness fails publication;
 the candidate must be qualified again with current evidence. The artifact expires
 after seven days. GitHub artifact visibility follows repository permissions and
 does not provide a Maintainer-only evidence vault; the derived record is designed
@@ -296,14 +479,48 @@ Checksums alone do not authenticate a release. Consumers must independently
 verify provenance against their approved repository, workflow and source
 commit; using values taken only from the downloaded candidate is insufficient.
 
-Example consumer verification, after independently determining EXPECTED_COMMIT:
+Download `release-provenance.jsonl` alongside the release asset. Establish
+`EXPECTED_COMMIT`, `REVIEWED_RELEASE_TAG` and the Sigstore trusted root from
+the reviewed release decision and configured trust channel before verification.
 
 ```sh
 gh attestation verify certweaver-0.1.0-py3-none-any.whl \
+  --bundle release-provenance.jsonl \
+  --custom-trusted-root "$REVIEWED_TRUSTED_ROOT" \
   --repo Yunushan/certweaver \
   --signer-workflow Yunushan/certweaver/.github/workflows/release.yml \
-  --source-digest "$EXPECTED_COMMIT"
+  --signer-digest "$EXPECTED_COMMIT" --source-digest "$EXPECTED_COMMIT" \
+  --source-ref "refs/tags/$REVIEWED_RELEASE_TAG" --deny-self-hosted-runners
 ```
+
+To verify every artifact in a staging assessment from locally retained bundles,
+use the pinned verifier and Sigstore trusted root approved separately from the
+candidate. Select the source ref, source commit, and signing workflow revision
+from the reviewed release decision. Keep downloaded bundles alongside the
+artifact bytes. The command processes one local artifact and bundle per assessed
+artifact ID. It requires GitHub-hosted runners and the SLSA v1 provenance
+predicate.
+
+```sh
+certweaver staging-provenance /restricted/staging/assessment.json \
+  --repo Yunushan/certweaver \
+  --signer-workflow Yunushan/certweaver/.github/workflows/release.yml \
+  --signer-digest "$REVIEWED_WORKFLOW_COMMIT" --source-commit "$EXPECTED_COMMIT" \
+  --source-ref "refs/tags/$REVIEWED_RELEASE_TAG" \
+  --gh /restricted/tools/gh --gh-sha256 "$REVIEWED_GH_SHA256" \
+  --trusted-root /restricted/trust/trusted_root.jsonl \
+  --trusted-root-sha256 "$REVIEWED_ROOT_SHA256" \
+  --artifact WHEEL_ID /restricted/candidate/wheel.whl /restricted/provenance/wheel.jsonl \
+  --artifact SDIST_ID /restricted/candidate/source.tar.gz /restricted/provenance/source.jsonl
+```
+
+Repeat `--artifact` for every subject artifact. The command verifies the
+assessment hash of each file and uses the pinned GitHub CLI to check the
+signature, signer and source. It reports artifact and bundle digests for the
+reviewer without modifying the assessment. The reviewer records the controlled
+provenance references and verifies the current repository identity through the
+approved release process. Offline bundles represent the repository name at
+signing time. [GitHub CLI attestation verification](https://cli.github.com/manual/gh_attestation_verify).
 
 The local checkout is uncommitted. A real invocation against its current HEAD
 correctly denied full qualification. Passing artifact fixtures in the test

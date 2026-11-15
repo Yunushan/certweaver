@@ -16,6 +16,16 @@ def test_sample_is_valid_except_expected_missing_secret_warnings() -> None:
     assert any("Secret file" in warning for warning in result.warnings)
 
 
+@pytest.mark.parametrize("addon", ["certManager", "approverPolicy", "trustManager", "traefik"])
+def test_addon_high_availability_must_be_boolean(addon: str) -> None:
+    data = sample()
+    data["spec"]["addons"][addon]["highAvailability"] = "false"
+    assert any(
+        f"spec.addons.{addon}.highAvailability must be a boolean" in error
+        for error in validate_config(data).errors
+    )
+
+
 def test_one_node_is_rejected_for_production_ha() -> None:
     data = sample()
     data["spec"]["platform"]["nodes"] = data["spec"]["platform"]["nodes"][:1]
@@ -42,6 +52,54 @@ def test_duplicate_keepalived_priority_is_rejected() -> None:
     data["spec"]["platform"]["nodes"][1]["keepalivedPriority"] = 150
     result = validate_config(data)
     assert any("Keepalived priorities" in error for error in result.errors)
+
+
+def test_keepalived_priority_compares_effective_defaults() -> None:
+    data = sample()
+    nodes = data["spec"]["platform"]["nodes"]
+    nodes[0]["keepalivedPriority"] = 140
+    del nodes[1]["keepalivedPriority"]
+    assert any("Effective Keepalived priorities" in e for e in validate_config(data).errors)
+
+
+@pytest.mark.parametrize(("field", "value", "message"), [
+    ("vip.address", "127.0.0.1", "usable unicast IPv4"),
+    ("vip.address", "10.20.30.255", "share a usable subnet"),
+    ("vip.prefixLength", 32, "prefixLength"),
+    ("node.address", "10.20.31.11", "share a usable subnet"),
+    ("node.interface", "eth0\nstate MASTER", "literal primary or per-node interface"),
+    ("vip.ports.http", 9345, "cannot bind VIP port 9345"),
+    ("vip.ports.https", 30443, "cannot bind VIP port 30443"),
+    ("node.sshPort", 8443, "cannot bind VIP port 8443"),
+])
+def test_managed_ha_rejects_invalid_topology(field, value, message):
+    data = sample()
+    platform = data["spec"]["platform"]
+    target, *keys = field.split(".")
+    record = platform["nodes"][0] if target == "node" else platform["vip"]
+    for key in keys[:-1]:
+        record = record[key]
+    record[keys[-1]] = value
+    assert any(message in error for error in validate_config(data).errors)
+
+
+def test_per_node_interface_can_override_shared_setting() -> None:
+    data = sample()
+    del data["spec"]["platform"]["vip"]["interface"]
+    assert validate_config(data).errors == []
+    del data["spec"]["platform"]["nodes"][2]["interface"]
+    assert any("per-node interface" in error for error in validate_config(data).errors)
+
+
+@pytest.mark.parametrize("raw", ["abcdefgh\nrouter_id INJECTED", "abcdéfgx", "abc_defg"])
+def test_keepalived_auth_rejects_invalid_profile_without_echoing_value(tmp_path, raw):
+    data = sample()
+    auth = tmp_path / "fixture-auth"
+    auth.write_text(raw, encoding="utf-8")
+    data["spec"]["secrets"]["keepalivedAuthFile"] = str(auth)
+    result = validate_config(data)
+    assert any("Keepalived auth file requires" in error for error in result.errors)
+    assert raw not in str(result.errors)
 
 
 def test_production_cert_manager_auto_approval_is_rejected() -> None:
@@ -263,3 +321,15 @@ def test_unimplemented_issuer_automation_cannot_silently_succeed(issuer: str) ->
         f"Managed issuer {issuer} is not implemented" in error
         for error in validate_config(data).errors
     )
+
+
+@pytest.mark.parametrize("version,digest", [
+    ("v0.26.0", "sha256:" + "a" * 64),
+    ("v0.29.0-rc.1", "sha256:" + "a" * 64),
+    ("v0.29.0", "latest"),
+])
+def test_enabled_approver_policy_requires_patched_chart_and_image_digest(version, digest):
+    data = sample()
+    data["spec"]["addons"]["approverPolicy"]["enabled"] = True
+    data["spec"]["versions"].update(approverPolicy=version, approverPolicyImageDigest=digest)
+    assert any("approver-policy requires" in error for error in validate_config(data).errors)

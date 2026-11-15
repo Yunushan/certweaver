@@ -22,6 +22,16 @@
       {{ certweaver_chart_cache_root }}/{{ certweaver_chart_key }}/{{ certweaver_chart_checksum[7:] | lower }}/chart.tgz
     certweaver_chart_verified: false
 
+- name: Require the reviewed existing-CA chart version
+  ansible.builtin.assert:
+    that:
+      - certweaver_chart_key == 'step_ca_chart'
+      - certweaver_chart_name == 'step-certificates'
+      - certweaver_chart_version == '1.30.1'
+      - certweaver_chart_checksum | lower == 'sha256:1a211cfa59eab3bea4712a7b344e8c8e8714ee784655b6ba36d9689870044c03'
+    fail_msg: Existing-CA mode requires the reviewed Smallstep 1.30.1 archive.
+  when: certweaver_chart_prepare_step_ca_existing
+
 - name: Explain unverified chart acquisition in check mode
   ansible.builtin.debug:
     msg: "Check mode skips chart acquisition, metadata verification and installation; it grants no archive-verification proof."
@@ -192,6 +202,33 @@
             ((certweaver_chart_metadata.stdout | from_yaml).version | string | regex_replace('^v', '')) ==
             (certweaver_chart_version | regex_replace('^v', ''))
         fail_msg: "Approved archive does not match the requested chart name and version."
+
+    - name: Derive the existing-CA package from the verified upstream chart
+      ansible.builtin.script:
+        cmd: >-
+          prepare-step-ca-chart.py
+          {{ certweaver_chart_archive_path | quote }}
+          {{ (certweaver_chart_directory ~ '/existing-ca.tgz') | quote }}
+        executable: "{{ ansible_facts.python.executable | default('/usr/bin/python3') }}"
+      register: certweaver_step_ca_chart_preparation
+      changed_when: "'Prepared reviewed existing-CA chart' in certweaver_step_ca_chart_preparation.stdout"
+      when: certweaver_chart_prepare_step_ca_existing
+
+    - name: Select the derived existing-CA package for Helm
+      ansible.builtin.set_fact:
+        certweaver_chart_archive_path: "{{ certweaver_chart_directory }}/existing-ca.tgz"
+        certweaver_step_ca_existing_values: >-
+          {{ certweaver_chart_directory }}/values-{{ certweaver_chart_step_ca_values | to_json | hash('sha256') }}.json
+      when: certweaver_chart_prepare_step_ca_existing
+
+    - name: Store the immutable existing-CA overrides
+      ansible.builtin.copy:
+        content: "{{ certweaver_chart_step_ca_values | to_json }}"
+        dest: "{{ certweaver_step_ca_existing_values }}"
+        owner: root
+        group: root
+        mode: "0600"
+      when: certweaver_chart_prepare_step_ca_existing
 
     - name: Record verified chart payload for the local installation command
       ansible.builtin.set_fact:

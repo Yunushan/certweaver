@@ -1,0 +1,100 @@
+---
+# Bootstrap the fresh control plane with the reviewed configuration.
+- name: Require explicit bootstrap inputs
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_bootstrap_authorized | default(false) is sameas true
+      - certweaver_kubeadm_binary is defined
+      - certweaver_kubeadm_binary_sha256 is defined
+      - certweaver_kubeadm_expected_version is defined
+      - certweaver_kubeadm_upload_certs is defined
+      - certweaver_kubeadm_upload_certs is boolean
+      - certweaver_kubeadm_init_configuration is defined
+      - certweaver_kubeadm_init_configuration is string
+      - certweaver_kubeadm_init_configuration | length > 0
+    fail_msg: Approved kubeadm bootstrap inputs are incomplete.
+  no_log: true
+
+- name: Bind bootstrap configuration to the approved topology
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_upload_certs == (groups['kubeadm_control_planes'] | length > 1)
+      - >-
+        not (certweaver_kubeadm_allow_control_plane_workloads | default(false)) or
+        groups['kubeadm_nodes'] | default([]) | sort == groups['kubeadm_control_planes'] | sort
+      - >-
+        certweaver_kubeadm_init_configuration | certweaver_validate_kubeadm_init({
+          'name': inventory_hostname, 'address': certweaver_kubeadm_expected_address,
+          'criSocket': certweaver_kubeadm_cri_socket, 'version': certweaver_kubeadm_expected_version,
+          'endpoint': certweaver_kubeadm_expected_endpoint, 'san': certweaver_kubeadm_expected_san,
+          'podCIDR': certweaver_kubeadm_pod_cidr, 'serviceCIDR': certweaver_kubeadm_service_cidr,
+          'proxyMode': certweaver_kubeadm_proxy_mode | default(none),
+          'imageRepository': (certweaver_kubeadm_images | default({})).repository | default(none),
+          'ha': (groups['kubeadm_control_planes'] | length > 1),
+          'allowControlPlaneWorkloads': certweaver_kubeadm_allow_control_plane_workloads | default(false)})
+    fail_msg: Bootstrap configuration does not match the approved profile.
+  no_log: true
+
+- name: Recheck the bootstrap host before mutation
+  ansible.builtin.include_role:
+    name: kubeadm_preflight
+
+- name: Check minimum runtime prerequisites before bootstrap
+  ansible.builtin.include_role:
+    name: kubeadm_runtime_preflight
+
+- name: Check CRI runtime readiness before bootstrap
+  ansible.builtin.include_role:
+    name: kubeadm_cri_health
+
+- name: Recheck Kubernetes binaries before bootstrap
+  ansible.builtin.include_role:
+    name: kubeadm_binary_preflight
+
+- name: Bootstrap with a private configuration
+  when: not ansible_check_mode
+  block:
+    - name: Create a temporary bootstrap helper
+      ansible.builtin.tempfile:
+        state: file
+        path: /run
+        prefix: certweaver-kubeadm-helper-
+      register: certweaver_kubeadm_bootstrap_helper
+
+    - name: Stage the bootstrap helper with restricted permissions
+      ansible.builtin.copy:
+        src: bootstrap.py
+        dest: "{{ certweaver_kubeadm_bootstrap_helper.path }}"
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Validate and execute the approved kubeadm bootstrap
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - "{{ certweaver_kubeadm_bootstrap_helper.path }}"
+          - --kubeadm
+          - "{{ certweaver_kubeadm_binary }}"
+          - --sha256
+          - "{{ certweaver_kubeadm_binary_sha256 }}"
+          - --version
+          - "{{ certweaver_kubeadm_expected_version }}"
+          - --upload-certs
+          - "{{ 'yes' if certweaver_kubeadm_upload_certs else 'no' }}"
+        stdin: "{{ certweaver_kubeadm_init_configuration }}"
+        stdin_add_newline: false
+      changed_when: true
+      no_log: true
+
+    - name: Persist kubelet startup after successful bootstrap
+      ansible.builtin.systemd_service:
+        name: kubelet.service
+        enabled: true
+
+  always:
+    - name: Remove the temporary bootstrap helper
+      ansible.builtin.file:
+        path: "{{ certweaver_kubeadm_bootstrap_helper.path }}"
+        state: absent
+      when: certweaver_kubeadm_bootstrap_helper.path is defined

@@ -1,0 +1,15 @@
+---
+- name: Apply this reviewed stage and wait for its CRDs
+  ansible.builtin.command:
+    argv: [/usr/bin/python3, "{{ certweaver_kubeadm_cni_tmp.path }}/apply-cni.py"]
+    stdin: >-
+      {{ {'kubectl': certweaver_kubectl_path, 'kubectlSHA256': certweaver_kubectl_sha256,
+          'server': certweaver_kubeadm_expected_server,
+          'caCertificateSHA256': certweaver_kubeadm_ca_certificate_sha256,
+          'manifestSHA256': certweaver_cni_stage.sha256,
+          'manifestBase64': certweaver_cni_stage.manifest | b64encode,
+          'waitForCRDs': certweaver_cni_stage.crds,
+          'waitForDiscovery': certweaver_cni_stage.discoveries} | to_json }}
+    stdin_add_newline: false
+  changed_when: true
+  no_log: true

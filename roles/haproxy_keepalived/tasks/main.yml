@@ -2,11 +2,39 @@
   ansible.builtin.assert:
     that:
       - certweaver_vip | length > 0
-      - certweaver_vip_interface | length > 0
+      - certweaver_node_interface | default('') is match('^[A-Za-z0-9_.-]{1,15}\Z')
       - certweaver_keepalived_auth_file is not none
-      - lookup('ansible.builtin.file', certweaver_keepalived_auth_file, errors='ignore') | length >= 8
-    fail_msg: "VIP, interface, and an 8+ character Keepalived auth file are required."
+    fail_msg: "VIP, interface, and a Keepalived auth file are required."
   no_log: true
+
+- name: Snapshot Keepalived authentication once on the controller
+  ansible.builtin.set_fact:
+    certweaver_keepalived_auth: >-
+      {{ lookup('ansible.builtin.file', certweaver_keepalived_auth_file) | trim }}
+  no_log: true
+
+- name: Require a safe Keepalived authentication value
+  ansible.builtin.assert:
+    that:
+      - certweaver_keepalived_auth is match('^[A-Za-z0-9]{8}[A-Za-z0-9_-]*\Z')
+  no_log: true
+
+- name: Inspect IPv4 addresses on the reviewed Keepalived interface
+  ansible.builtin.command:
+    argv: [/usr/sbin/ip, -j, "-4", address, show, dev, "{{ certweaver_node_interface }}"]
+  register: certweaver_keepalived_interface_addresses
+  changed_when: false
+  check_mode: false
+
+- name: Require the reviewed node IPv4 address and prefix on the selected interface
+  ansible.builtin.assert:
+    that:
+      - (certweaver_keepalived_interface_addresses.stdout | from_json) | length == 1
+      - >-
+        ((certweaver_keepalived_interface_addresses.stdout | from_json)[0].addr_info |
+        selectattr('local', 'equalto', ansible_host) |
+        selectattr('prefixlen', 'equalto', certweaver_vip_prefix_length) | list | length) == 1
+    fail_msg: The reviewed node IPv4 address and prefix must be present on the selected interface.
 
 - name: Install HAProxy and Keepalived
   ansible.builtin.dnf:
@@ -41,15 +69,31 @@
     group: root
     mode: "0755"
 
-- name: Render HAProxy configuration
-  ansible.builtin.template:
-    src: haproxy.cfg.j2
-    dest: /etc/haproxy/haproxy.cfg
+- name: Install the managed RKE2 API backend observation command
+  ansible.builtin.copy:
+    src: capture-api-backends.py
+    dest: /usr/local/sbin/capture-certweaver-api-backends
     owner: root
     group: root
-    mode: "0640"
-    validate: /usr/sbin/haproxy -c -f %s
-  notify: Restart HAProxy
+    mode: "0755"
+  when: certweaver_mode == 'rke2-ha'
+
+- name: Recheck the pinned HAProxy readiness credentials immediately before rendering
+  ansible.builtin.import_tasks: readiness.yml
+  vars:
+    certweaver_haproxy_readiness_recheck: true
+  when: certweaver_haproxy_api_readiness is defined
+
+- name: Clear functional readiness activation state when the policy is removed
+  ansible.builtin.file:
+    path: /etc/haproxy/certweaver-readiness/applied
+    state: absent
+  when:
+    - certweaver_mode == 'rke2-ha'
+    - certweaver_haproxy_api_readiness is not defined
+
+- name: Reconcile the reviewed HAProxy configuration
+  ansible.builtin.import_tasks: configure.yml
 
 - name: Render Keepalived configuration
   ansible.builtin.template:
@@ -67,6 +111,12 @@
     name: haproxy
     enabled: true
     state: started
+
+- name: Reconcile the fingerprint of the running HTTPS readiness configuration
+  ansible.builtin.import_tasks: readiness-reload.yml
+  when:
+    - certweaver_haproxy_api_readiness is defined
+    - not ansible_check_mode
 
 - name: Enable Keepalived
   ansible.builtin.systemd:

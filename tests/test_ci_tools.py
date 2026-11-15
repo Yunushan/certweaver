@@ -108,12 +108,14 @@ def test_plaintext_redirect_is_never_followed():
 
 
 def test_checked_in_tool_lock_has_supported_sources_and_hashes():
-    for name in ("syft", "trivy", "helm", "cosign", "kube-apiserver", "etcd"):
+    for name in ("syft", "trivy", "helm", "cosign", "kube-apiserver", "etcd", "age"):
         assert installer["tool_record"](project_root(), name)["member"] == (
             "linux-amd64/helm"
             if name == "helm"
             else "etcd-v3.6.8-linux-amd64/etcd"
             if name == "etcd"
+            else "age/age"
+            if name == "age"
             else name
         )
 

@@ -1,0 +1,65 @@
+---
+- name: Verify installed HAProxy configuration against the controller-rendered fingerprint
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -c
+      - "{{ lookup('ansible.builtin.file', role_path + '/files/verify-readiness.py') }}"
+      - rendered-config
+      - "{{ certweaver_haproxy_configuration_sha256 }}"
+  changed_when: false
+  timeout: 5
+
+- name: Read the last successfully reloaded HAProxy configuration checksum
+  ansible.builtin.stat:
+    path: /etc/haproxy/certweaver-readiness/applied
+    follow: false
+  register: certweaver_haproxy_readiness_applied
+
+- name: Require a safe applied-state file when present
+  ansible.builtin.assert:
+    that:
+      - >-
+        not certweaver_haproxy_readiness_applied.stat.exists or
+        (certweaver_haproxy_readiness_applied.stat.isreg and
+         certweaver_haproxy_readiness_applied.stat.uid == 0 and
+         certweaver_haproxy_readiness_applied.stat.mode == '0600' and
+         certweaver_haproxy_readiness_applied.stat.nlink == 1 and
+         certweaver_haproxy_readiness_applied.stat.size in [40, 64])
+    fail_msg: Unsafe HAProxy readiness applied-state file.
+
+- name: Read the applied checksum
+  ansible.builtin.slurp:
+    src: /etc/haproxy/certweaver-readiness/applied
+  register: certweaver_haproxy_readiness_current
+  when: certweaver_haproxy_readiness_applied.stat.exists
+
+- name: Reload pending HAProxy configuration and mark successful activation
+  when: >-
+    certweaver_haproxy_configuration.changed or
+    (certweaver_haproxy_readiness_current.content | default('') | b64decode) !=
+    certweaver_haproxy_configuration_sha256
+  block:
+    - name: Reload HAProxy with its verified configuration
+      ansible.builtin.systemd:
+        name: haproxy
+        state: reloaded
+
+    - name: Recheck the installed configuration after reload
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - "{{ lookup('ansible.builtin.file', role_path + '/files/verify-readiness.py') }}"
+          - rendered-config
+          - "{{ certweaver_haproxy_configuration_sha256 }}"
+      changed_when: false
+      timeout: 5
+
+    - name: Record the controller-rendered SHA-256 after successful verification and reload
+      ansible.builtin.copy:
+        content: "{{ certweaver_haproxy_configuration_sha256 }}"
+        dest: /etc/haproxy/certweaver-readiness/applied
+        owner: root
+        group: root
+        mode: "0600"

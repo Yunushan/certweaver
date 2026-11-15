@@ -32,3 +32,15 @@ def test_fresh_cluster_profiles_do_not_require_an_uninstalled_monitoring_operato
     for filename in ("rke2-ha.yml", "k3s-ha.yml"):
         config = load_config(project_root() / "examples" / "configs" / filename)
         assert not config["spec"]["addons"]["monitoring"]["prometheusRules"]
+
+
+def test_single_node_kubernetes_example_is_explicitly_non_ha() -> None:
+    config = load_config(project_root() / "examples/configs/existing-kubernetes-single.yml")
+    assert config["spec"]["mode"] == "existing-kubernetes"
+    assert not config["spec"]["addons"]["certManager"]["highAvailability"]
+    assert not config["spec"]["addons"]["approverPolicy"]["highAvailability"]
+    assert not config["spec"]["addons"]["trustManager"]["highAvailability"]
+    assert not config["spec"]["addons"]["traefik"]["highAvailability"]
+    result = validate_config(config)
+    assert not result.errors
+    assert any("single replica" in warning for warning in result.warnings)

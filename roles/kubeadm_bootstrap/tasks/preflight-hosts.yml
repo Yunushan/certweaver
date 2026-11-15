@@ -1,0 +1,223 @@
+---
+- name: Check memory on every node before preparation
+  ansible.builtin.assert:
+    that: ansible_facts.memtotal_mb | default(0) | int >= 1700
+    fail_msg: A kubeadm node must have at least 1700 MiB of OS-visible memory. Provision at least 2 GiB of RAM.
+
+- name: Read the available control-plane CPU count
+  ansible.builtin.command:
+    argv: [/usr/bin/nproc]
+  register: certweaver_kubeadm_cpus
+  changed_when: false
+  check_mode: false
+  when: inventory_hostname in groups['kubeadm_control_planes']
+
+- name: Require two available CPUs for each control plane
+  ansible.builtin.assert:
+    that: certweaver_kubeadm_cpus.stdout | trim | int >= 2
+    fail_msg: Each kubeadm control plane requires at least two available CPUs.
+  when: inventory_hostname in groups['kubeadm_control_planes']
+
+- name: Check filesystems used for fresh kubeadm provisioning
+  ansible.builtin.script:
+    cmd: >-
+      {{ ([role_path ~ '/files/check-storage.py', '/run', '/etc/kubernetes', '/etc/systemd/system',
+           '/etc/cni/net.d', '/opt/cni/bin', '/var/lib/kubelet', '/var/lib/cni']
+          + (['/var/lib/etcd'] if certweaver_kubeadm_storage_control_plane else [])
+          + (['/var/tmp', '/usr/bin', '/var/lib'] if certweaver_kubeadm_packages is defined else [])
+          + (['/var/tmp', '/usr/local/bin', '/etc/containerd', '/var/lib/containerd']
+             if certweaver_kubeadm_runtime_bundle is defined else [])
+          + (['/etc/certweaver']
+             if certweaver_kubeadm_storage_control_plane and certweaver_kubeadm_lb_profile is defined else []))
+          | map('quote') | join(' ') }}
+    executable: /usr/bin/python3
+  vars:
+    certweaver_kubeadm_storage_control_plane: "{{ inventory_hostname in groups['kubeadm_control_planes'] }}"
+  changed_when: false
+  check_mode: false
+
+- name: Record the controller time before reading the fleet clocks
+  ansible.builtin.set_fact:
+    certweaver_kubeadm_clock_start: "{{ lookup('ansible.builtin.pipe', '/usr/bin/date +%s') }}"
+  run_once: true
+
+- name: Read the current epoch on every node
+  ansible.builtin.command:
+    argv: [/usr/bin/date, '+%s']
+  register: certweaver_kubeadm_host_clock
+  changed_when: false
+  check_mode: false
+
+- name: Record the controller time after reading the fleet clocks
+  ansible.builtin.set_fact:
+    certweaver_kubeadm_clock_end: "{{ lookup('ansible.builtin.pipe', '/usr/bin/date +%s') }}"
+  run_once: true
+
+- name: Require node clocks to agree with the controller within the sampled window
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_host_clock.stdout | trim is match('^[0-9]+\Z')
+      - certweaver_kubeadm_clock_end | int >= certweaver_kubeadm_clock_start | int
+      - certweaver_kubeadm_clock_end | int - certweaver_kubeadm_clock_start | int <= 60
+      - certweaver_kubeadm_host_clock.stdout | int >= certweaver_kubeadm_clock_start | int - 60
+      - certweaver_kubeadm_host_clock.stdout | int <= certweaver_kubeadm_clock_end | int + 60
+    fail_msg: >-
+      Cannot verify the kubeadm host clock. Check controller and node time synchronization
+      and retry if the fleet clock sample took more than 60 seconds.
+
+- name: Look for existing listeners on Kubernetes bootstrap ports
+  ansible.builtin.command:
+    argv:
+      - "{{ '/usr/sbin/ss' if certweaver_kubeadm_expected_os == 'rocky-10' else '/usr/bin/ss' }}"
+      - -H
+      - -ltn
+      - "{{ certweaver_kubeadm_listener_filter }}"
+  vars:
+    certweaver_kubeadm_listener_filter: >-
+      ( sport = :10248 or sport = :10249 or sport = :10250 or sport = :10256{% if inventory_hostname in groups['kubeadm_control_planes'] %}
+      or sport = :6443 or sport = :2379 or sport = :2380 or sport = :10257 or sport = :10259{% endif %} )
+  register: certweaver_kubeadm_bootstrap_listeners
+  changed_when: false
+  check_mode: false
+
+- name: Require Kubernetes bootstrap ports to be unused
+  ansible.builtin.assert:
+    that: certweaver_kubeadm_bootstrap_listeners.stdout | trim == ''
+    fail_msg: >-
+      An existing TCP listener occupies a Kubernetes bootstrap port.
+      Inspect the listed sockets on this node before provisioning.
+      {{ certweaver_kubeadm_bootstrap_listeners.stdout_lines | join('; ') }}
+
+- name: Inspect the host prerequisites needed by Kubernetes
+  ansible.builtin.command:
+    argv: "{{ item }}"
+  loop:
+    - [/usr/bin/stat, -f, -c, '%T', /sys/fs/cgroup]
+    - [/usr/bin/cat, /proc/sys/net/ipv4/ip_forward]
+  register: certweaver_kubeadm_kernel_checks
+  changed_when: false
+  check_mode: false
+
+- name: Require cgroup v2 and IPv4 forwarding
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_kernel_checks.results[0].stdout | trim == 'cgroup2fs'
+      - certweaver_kubeadm_kernel_checks.results[1].stdout | trim == '1'
+    fail_msg: Enable cgroup v2 and IPv4 forwarding in the approved OS baseline before provisioning.
+
+- name: Verify pod and Service CIDRs do not overlap directly attached IPv4 networks
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -c
+      - |
+        import ipaddress, json, subprocess, sys
+        pod, service = map(ipaddress.IPv4Network, sys.argv[1:3])
+        observed = subprocess.check_output(
+            ["/usr/sbin/ip", "-j", "-4", "address", "show"], text=True, timeout=10
+        )
+        for interface in json.loads(observed):
+            for address in interface.get("addr_info", []):
+                attached = ipaddress.IPv4Interface(
+                    f"{address['local']}/{address['prefixlen']}"
+                ).network
+                if pod.overlaps(attached) or service.overlaps(attached):
+                    sys.exit("A kubeadm CIDR overlaps a locally assigned IPv4 subnet")
+      - "{{ certweaver_kubeadm_pod_cidr }}"
+      - "{{ certweaver_kubeadm_service_cidr }}"
+  changed_when: false
+  check_mode: false
+
+- name: Check the kernel route from the approved node address to each peer
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -c
+      - |
+        import json, subprocess, sys
+        source = sys.argv[1]
+        for peer in sorted(set(json.loads(sys.argv[2])) - {source}):
+            try:
+                result = subprocess.run(
+                    ["/usr/sbin/ip", "-j", "-4", "route", "get", peer, "from", source],
+                    capture_output=True, check=True, text=True, timeout=3
+                )
+                routes = json.loads(result.stdout)
+                route, = routes
+                if (route.get("type", "unicast") != "unicast"
+                        or not route.get("dev") or route["dev"] == "lo"):
+                    raise ValueError("Expected a unicast peer route through a network interface")
+            except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+                sys.exit(f"No usable IPv4 route from {source} to approved kubeadm peer {peer}")
+      - "{{ certweaver_kubeadm_expected_address }}"
+      - >-
+        {{ groups['kubeadm_nodes'] |
+           map('extract', hostvars, 'certweaver_kubeadm_expected_address') | list | to_json }}
+  changed_when: false
+  check_mode: false
+  when: groups['kubeadm_nodes'] | length > 1
+
+- name: Require a supported kernel for nftables kube-proxy
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.kernel is match('^[0-9]+\.[0-9]+')
+      - ansible_facts.kernel | regex_search('^[0-9]+\.[0-9]+') is version('5.13', '>=')
+    fail_msg: nftables kube-proxy requires a Linux kernel of at least version 5.13.
+  when: certweaver_kubeadm_proxy_mode | default('iptables') == 'nftables'
+
+- name: Read the installed nftables tool version
+  ansible.builtin.command:
+    argv: [/usr/sbin/nft, --version]
+  register: certweaver_kubeadm_nft
+  changed_when: false
+  check_mode: false
+  when: certweaver_kubeadm_proxy_mode | default('iptables') == 'nftables'
+
+- name: Require a supported nftables tool for kube-proxy
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_nft.stdout is match('^nftables v[0-9]+\.[0-9]+\.[0-9]+')
+      - >-
+        (certweaver_kubeadm_nft.stdout | regex_search('[0-9]+\.[0-9]+\.[0-9]+')) is version('1.0.1', '>=')
+    fail_msg: nftables kube-proxy requires nft version 1.0.1 or newer.
+  when: certweaver_kubeadm_proxy_mode | default('iptables') == 'nftables'
+
+- name: Read the active host security mode
+  ansible.builtin.command:
+    argv: "{{ ['/usr/sbin/getenforce'] if certweaver_kubeadm_expected_os == 'rocky-10' else
+              ['/usr/bin/cat', '/sys/module/apparmor/parameters/enabled'] }}"
+  register: certweaver_kubeadm_security_mode
+  changed_when: false
+  check_mode: false
+
+- name: Require enforcing SELinux on Rocky or enabled AppArmor on Ubuntu
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_security_mode.stdout | trim == ('Enforcing' if certweaver_kubeadm_expected_os == 'rocky-10' else 'Y')
+    fail_msg: The kubeadm baseline requires enforcing SELinux on Rocky Linux or enabled AppArmor on Ubuntu.
+
+- name: Read the local machine identifier without logging it
+  ansible.builtin.command:
+    argv: [/usr/bin/cat, /etc/machine-id]
+  register: certweaver_kubeadm_machine_id
+  changed_when: false
+  check_mode: false
+  no_log: true
+
+- name: Require a valid initialized machine identifier
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_machine_id.stdout is match('^[0-9a-f]{32}$')
+      - certweaver_kubeadm_machine_id.stdout != '00000000000000000000000000000000'
+    fail_msg: Every candidate requires a valid initialized machine identifier.
+  no_log: true
+
+- name: Require distinct machine identifiers across the fleet
+  ansible.builtin.assert:
+    that:
+      - >-
+        (groups['kubeadm_nodes'] | map('extract', hostvars, ['certweaver_kubeadm_machine_id', 'stdout']) |
+         list | unique | list | length) == (groups['kubeadm_nodes'] | length)
+    fail_msg: Candidate hosts have duplicate machine identifiers.
+  run_once: true
+  no_log: true

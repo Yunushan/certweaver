@@ -3,6 +3,9 @@ global
     log /dev/log local1 notice
     chroot /var/lib/haproxy
     stats socket /run/haproxy/admin.sock mode 660 level admin expose-fd listeners
+{% if certweaver_mode == 'rke2-ha' %}
+    stats socket /run/haproxy/certweaver-observe.sock mode 600 level user
+{% endif %}
     stats timeout 30s
     user haproxy
     group haproxy
@@ -26,9 +29,17 @@ frontend certweaver_kubernetes_api
 
 backend certweaver_kubernetes_api_nodes
     balance roundrobin
+{% if certweaver_haproxy_api_readiness is defined %}
+    option httpchk
+    http-check connect ssl sni {{ certweaver_haproxy_api_readiness.serverName }}
+    http-check send meth GET uri /readyz ver HTTP/1.1 hdr Host {{ certweaver_haproxy_api_readiness.serverName }}
+    http-check expect status 200
+    http-check expect rstring ^ok$
+{% else %}
     option tcp-check
+{% endif %}
 {% for host in groups['cluster_servers'] %}
-    server {{ host }} {{ hostvars[host].ansible_host }}:6443 check inter 2s fall 3 rise 2
+    server {{ host }} {{ hostvars[host].ansible_host }}:6443 check inter 2s fall 3 rise 2{% if certweaver_haproxy_api_readiness is defined %} verify required verifyhost {{ certweaver_haproxy_api_readiness.serverName }} ca-file /etc/haproxy/certweaver-readiness/{{ certweaver_haproxy_api_readiness.serverCaSHA256 }}.ca.pem crt /etc/haproxy/certweaver-readiness/{{ certweaver_haproxy_readiness_client_sha256 }}.client.pem{% endif +%}
 {% endfor %}
 
 frontend certweaver_cluster_registration

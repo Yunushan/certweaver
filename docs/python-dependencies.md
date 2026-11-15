@@ -19,6 +19,11 @@ Core 2.19; Python 3.12 and later resolve Core 2.21. Runtime Python versions belo
 prove execution on every platform; the declared CI matrix and recorded local
 runs define the available compatibility evidence.
 
+The runtime profile includes the maintained `cryptography` X.509 library.
+The internal HTTPS probe uses it to derive a SHA-256 fingerprint of the
+SubjectPublicKeyInfo from the peer certificate after TLS verification. The
+release verifier uses the same dependency to inspect Fulcio certificates.
+
 The development/controller profile includes `pywinrm` and its hash-locked
 NTLM dependency closure. Ansible's WinRM connection plugin requires this library
 on the controller; installing `ansible-core` and Windows collections alone does

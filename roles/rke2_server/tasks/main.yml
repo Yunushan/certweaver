@@ -16,13 +16,34 @@
     name: snapshot_config
   tags: [always]
 
+- name: Require protected RKE2 credential logging
+  ansible.builtin.assert:
+    that: not (lookup('ansible.builtin.config', 'DEFAULT_DEBUG') | bool)
+    fail_msg: Disable Ansible debug before reconciling RKE2 credentials.
+
+- name: Read the configured RKE2 bootstrap or secure token once
+  ansible.builtin.set_fact:
+    certweaver_rke2_configured_token: >-
+      {{ (lookup('ansible.builtin.file', certweaver_rke2_token_file, errors='ignore') | default('', true) | trim)
+         if certweaver_rke2_token_file | default(none) else '' }}
+  no_log: true
+
 - name: Verify RKE2 token file
   ansible.builtin.assert:
     that:
-      - certweaver_rke2_token_file is not none
-      - lookup('ansible.builtin.file', certweaver_rke2_token_file, errors='ignore') | trim | length >= 16
-    fail_msg: "Create a strong RKE2 token file on the Ansible controller."
+      - 16 <= certweaver_rke2_configured_token | length <= 4096
+      - certweaver_rke2_configured_token is match('^[^\r\n]+\Z')
+      - >-
+        not certweaver_rke2_configured_token.startswith('K10') or
+        certweaver_rke2_configured_token is match(certweaver_rke2_secure_token_pattern)
+    fail_msg: Create a strong RKE2 token file on the Ansible controller.
   no_log: true
+
+- name: Require CA-pinned credentials for RKE2 peers
+  ansible.builtin.include_tasks: join-token.yml
+  when:
+    - inventory_hostname in groups.get('cluster_joiners', [])
+    - not ansible_check_mode
 
 - name: Verify RKE2 installer checksum
   ansible.builtin.assert:
@@ -88,6 +109,13 @@
   notify: Restart RKE2
   no_log: true
   diff: false
+  when: not ansible_check_mode or inventory_hostname not in groups.get('cluster_joiners', [])
+
+- name: Clear working RKE2 token variables after rendering
+  ansible.builtin.set_fact:
+    certweaver_rke2_configured_token: ""
+    certweaver_rke2_secure_token: {}
+  no_log: true
 
 - name: Enable and start RKE2 server
   ansible.builtin.systemd:

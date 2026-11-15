@@ -1,0 +1,123 @@
+---
+# Fresh-host preparation for the internal kubeadm provisioning sequence.
+- name: Prepare Kubernetes packages and runtime on the approved kubeadm fleet
+  hosts: kubeadm_nodes
+  become: true
+  gather_facts: true
+  strategy: ansible.builtin.linear
+  any_errors_fatal: true
+  tasks:
+    - name: Require authorization and complete kubeadm fleet selection
+      ansible.builtin.assert:
+        that:
+          - ansible_check_mode or certweaver_kubeadm_host_preparation_authorized | default(false) is sameas true
+          - ansible_play_hosts_all | sort == groups['kubeadm_nodes'] | sort
+          - groups['kubeadm_bootstrap'] | default([]) | length == 1
+          - groups['kubeadm_bootstrap'][0] in groups['kubeadm_nodes']
+        fail_msg: Host preparation requires explicit authorization and the complete kubeadm fleet.
+
+    - name: Inspect the entire fleet before installing anything
+      ansible.builtin.include_role:
+        name: kubeadm_preflight
+      vars:
+        certweaver_kubeadm_preparation_inspection: true
+
+    - name: Check host prerequisites and machine identities across the fleet
+      ansible.builtin.include_role:
+        name: kubeadm_bootstrap
+        tasks_from: preflight-hosts.yml
+
+    - name: Check managed load-balancer prerequisites before host preparation
+      ansible.builtin.include_role:
+        name: kubeadm_lb_preflight
+      vars:
+        certweaver_kubeadm_preparation_inspection: true
+      when:
+        - certweaver_kubeadm_lb_profile is defined
+        - inventory_hostname in groups['kubeadm_control_planes']
+
+    - name: Require the managed VIP to be unassigned on the inventory before preparation
+      ansible.builtin.assert:
+        that: certweaver_kubeadm_lb_profile.loadBalancer.endpoint not in ansible_facts.all_ipv4_addresses
+        fail_msg: The proposed managed VIP is already assigned on an inventory host.
+      when: certweaver_kubeadm_lb_profile is defined
+
+    - name: Verify approved package inputs on all hosts before making changes
+      ansible.builtin.include_role:
+        name: kubeadm_bootstrap
+        tasks_from: review-packages.yml
+      when: certweaver_kubeadm_packages is defined
+
+    - name: Verify approved runtime inputs on all hosts before making changes
+      ansible.builtin.include_role:
+        name: kubeadm_bootstrap
+        tasks_from: review-runtime.yml
+      when: certweaver_kubeadm_runtime_bundle is defined
+
+    - name: Verify the pinned tools required from the OS baseline
+      ansible.builtin.include_role:
+        name: kubeadm_bootstrap
+        tasks_from: review-host-tools.yml
+
+    - name: Inspect the existing runtime when no managed bundle is supplied
+      ansible.builtin.include_role:
+        name: kubeadm_runtime_preflight
+      when: certweaver_kubeadm_runtime_bundle is not defined
+
+    - name: Check the existing runtime before changing preinstalled hosts
+      ansible.builtin.include_role:
+        name: kubeadm_cri_health
+      vars:
+        certweaver_kubeadm_verify_images: false
+      when:
+        - not ansible_check_mode
+        - certweaver_kubeadm_runtime_bundle is not defined
+        - certweaver_kubeadm_packages is not defined
+
+    - name: Explain check-mode behavior
+      ansible.builtin.debug:
+        msg: Check mode verifies fresh-node state, installed inputs and declared bundles without installing packages or starting services.
+      when: ansible_check_mode
+
+    - name: Install the verified package bundle on each fresh host
+      ansible.builtin.include_role:
+        name: kubeadm_bootstrap
+        tasks_from: install-packages.yml
+      when:
+        - not ansible_check_mode
+        - certweaver_kubeadm_packages is defined
+
+    - name: Check the existing runtime with the newly installed CRI client
+      ansible.builtin.include_role:
+        name: kubeadm_cri_health
+      vars:
+        certweaver_kubeadm_crictl_path: /usr/bin/crictl
+        certweaver_kubeadm_crictl_sha256: "{{ certweaver_kubeadm_package_report.binarySHA256.crictl }}"
+        certweaver_kubeadm_verify_images: false
+      when:
+        - not ansible_check_mode
+        - certweaver_kubeadm_runtime_bundle is not defined
+        - certweaver_kubeadm_packages is defined
+
+    - name: Restrict verified empty directories on hosts with preinstalled packages
+      ansible.builtin.script:
+        cmd: "{{ (playbook_dir ~ '/../roles/kubeadm_bootstrap/files/bootstrap.py') | quote }} --operation prepare-dirs"
+        executable: /usr/bin/python3
+      register: certweaver_kubeadm_prepared_dirs
+      changed_when: certweaver_kubeadm_prepared_dirs.stdout | trim == 'Package directory permissions restricted'
+      when:
+        - not ansible_check_mode
+        - certweaver_kubeadm_packages is not defined
+
+    - name: Verify protected fresh-node state after preparation
+      ansible.builtin.include_role:
+        name: kubeadm_preflight
+      when: not ansible_check_mode
+
+    - name: Prepare the managed local runtime before kubeadm bootstrap
+      ansible.builtin.include_role:
+        name: kubeadm_bootstrap
+        tasks_from: install-runtime.yml
+      when:
+        - not ansible_check_mode
+        - certweaver_kubeadm_runtime_bundle is defined

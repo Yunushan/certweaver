@@ -53,7 +53,7 @@ def template_arguments(task, variables, root):
             index += 1
         elif flag == "--timeout":
             index += 2
-        elif flag in {"--namespace", "--set", "--values"}:
+        elif flag in {"--namespace", "--set", "--set-string", "--values"}:
             require(index + 1 < len(argv), "Chart flag is missing a value")
             value = argv[index + 1]
             if flag == "--values":
@@ -106,6 +106,16 @@ def inspect_rendered(key, documents):
         )
     elif key == "approverPolicy":
         require(any(d["kind"] == "Service" for d in documents), "Approver metrics service missing")
+        deployment = next(d for d in documents if d["kind"] == "Deployment")
+        containers = deployment["spec"]["template"]["spec"]["containers"]
+        require(
+            all(
+                re.fullmatch(r"quay\.io/jetstack/cert-manager-approver-policy@sha256:[a-f0-9]{64}",
+                             c["image"])
+                for c in containers
+            ),
+            "Approver-policy controller image must use an immutable digest",
+        )
     elif key == "trustManager":
         webhook = next(d for d in documents if d["kind"] == "ValidatingWebhookConfiguration")
         require(all(w["timeoutSeconds"] == 10 for w in webhook["webhooks"]), "Webhook timeout lost")
@@ -134,6 +144,36 @@ def inspect_rendered(key, documents):
     require(
         not any(d["kind"] in {"ServiceMonitor", "PodMonitor"} for d in documents),
         "Fresh-cluster baseline requires an uninstalled monitoring operator",
+    )
+
+
+def inspect_single_node_addons(key, documents):
+    """Check rendered single-replica workloads, not just the intended flags."""
+    names = (
+        {"cert-manager", "cert-manager-webhook", "cert-manager-cainjector"}
+        if key == "certManager"
+        else {"cert-manager-approver-policy"}
+        if key == "approverPolicy"
+        else {"trust-manager"}
+        if key == "trustManager"
+        else {"traefik"}
+        if key == "traefik"
+        else set()
+    )
+    require(bool(names), "Unsupported single-node chart")
+    deployments = {
+        doc["metadata"]["name"]: doc
+        for doc in documents
+        if doc.get("kind") == "Deployment" and doc["metadata"]["name"] in names
+    }
+    require(set(deployments) == names, "Single-node add-on deployments missing")
+    require(
+        all(doc["spec"]["replicas"] == 1 for doc in deployments.values()),
+        "Single-node add-ons must use one replica",
+    )
+    require(
+        not any(doc.get("kind") == "PodDisruptionBudget" for doc in documents),
+        "Single-node add-ons must not render disruption budgets",
     )
 
 
@@ -248,6 +288,29 @@ def verify(root, output, helm, charts, native):
         documents = [d for d in yaml.safe_load_all(rendered.stdout) if d is not None]
         inspect_rendered(key, documents)
         (destination / "rendered.yaml").write_bytes(rendered.stdout)
+        single_result = None
+        if key in {"certManager", "approverPolicy", "trustManager", "traefik"}:
+            single_config = load_config(root / "examples/configs/existing-kubernetes-single.yml")
+            single_vars = inventory_from_config(single_config)["all"]["vars"]
+            single_vars["certweaver_chart_archive_path"] = str(archive)
+            single_args = template_arguments(task, single_vars, root)
+            single_args.extend(
+                ["--kube-version", release, "--include-crds", "--api-versions",
+                 "cert-manager.io/v1", "--api-versions", "policy/v1/PodDisruptionBudget"]
+            )
+            single = subprocess.run(
+                [str(helm), *single_args], env=env, capture_output=True, timeout=60
+            )
+            (destination / "single-render.log").write_bytes(single.stderr)
+            require(single.returncode == 0, "Single-node Helm rendering failed: " + key)
+            single_documents = [d for d in yaml.safe_load_all(single.stdout) if d is not None]
+            inspect_single_node_addons(key, single_documents)
+            (destination / "single-rendered.yaml").write_bytes(single.stdout)
+            single_result = {
+                "resources": len(single_documents),
+                "renderedSha256": hashlib.sha256(single.stdout).hexdigest(),
+                "deployedFlagTranslation": single_args,
+            }
         results.append(
             {
                 "key": key,
@@ -257,6 +320,7 @@ def verify(root, output, helm, charts, native):
                 "renderedSha256": hashlib.sha256(rendered.stdout).hexdigest(),
                 "deployedFlagTranslation": args,
                 "valuesFile": "kubernetes/" + folder + "/values.yaml",
+                "singleNode": single_result,
             }
         )
     record = {

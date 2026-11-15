@@ -1,0 +1,27 @@
+---
+- name: Verify the declared repository bundle for this host on the controller
+  ansible.builtin.set_fact:
+    certweaver_kubeadm_package_report: >-
+      {{ certweaver_kubeadm_packages | certweaver_kubeadm_prepare_package_inputs(
+         certweaver_kubeadm_expected_os, ansible_facts.architecture, certweaver_kubeadm_expected_version) }}
+
+- name: Require consistent package and bootstrap executable pins
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_binary | default('/usr/bin/kubeadm') == '/usr/bin/kubeadm'
+      - certweaver_kubelet_binary | default('/usr/bin/kubelet') == '/usr/bin/kubelet'
+      - certweaver_kubectl_path | default('/usr/bin/kubectl') == '/usr/bin/kubectl'
+      - certweaver_kubeadm_crictl_path | default('/usr/bin/crictl') == '/usr/bin/crictl'
+      - >-
+        certweaver_kubeadm_binary_sha256 | default(certweaver_kubeadm_package_report.binarySHA256.kubeadm) ==
+        certweaver_kubeadm_package_report.binarySHA256.kubeadm
+      - >-
+        certweaver_kubelet_binary_sha256 | default(certweaver_kubeadm_package_report.binarySHA256.kubelet) ==
+        certweaver_kubeadm_package_report.binarySHA256.kubelet
+      - >-
+        certweaver_kubectl_sha256 | default(certweaver_kubeadm_package_report.binarySHA256.kubectl) ==
+        certweaver_kubeadm_package_report.binarySHA256.kubectl
+      - >-
+        certweaver_kubeadm_crictl_sha256 | default(certweaver_kubeadm_package_report.binarySHA256.crictl) ==
+        certweaver_kubeadm_package_report.binarySHA256.crictl
+    fail_msg: Kubernetes package pins and the approved bootstrap and join pins must agree.

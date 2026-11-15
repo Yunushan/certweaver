@@ -1,0 +1,24 @@
+---
+- name: Create a private transition-lock helper
+  ansible.builtin.tempfile:
+    state: file
+    path: /run
+    prefix: certweaver-join-lock-helper-
+  register: certweaver_kubeadm_lock_helper
+
+- name: Stage the transition-lock helper
+  ansible.builtin.copy:
+    src: join-lock.py
+    dest: "{{ certweaver_kubeadm_lock_helper.path }}"
+    owner: root
+    group: root
+    mode: '0700'
+
+- name: Acquire the bootstrap-host transition lock
+  ansible.builtin.command:
+    argv: [/usr/bin/python3, "{{ certweaver_kubeadm_lock_helper.path }}", acquire]
+    stdin: "{{ certweaver_kubeadm_lock_token }}"
+    stdin_add_newline: false
+  register: certweaver_kubeadm_lock_acquire
+  changed_when: true
+  no_log: true

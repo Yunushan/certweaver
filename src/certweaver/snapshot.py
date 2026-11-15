@@ -47,6 +47,10 @@ def transport_issues(content: str) -> list[str]:
             issues.append(f"RKE2 S3 configuration contains duplicate keys (line {number})")
             continue
         seen.add(key)
+        if key == "etcd-s3-endpoint" and "://" in value:
+            issues.append(
+                f"Production RKE2 S3 endpoint must omit the URL scheme (line {number})"
+            )
         if key in {"etcd-s3-insecure", "etcd-s3-skip-ssl-verify"} and value not in {
             "false",
             "False",

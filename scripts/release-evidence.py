@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import json
 import re
+import runpy
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -18,15 +19,10 @@ MAX_DB_BYTES = 2 * 1024 * 1024 * 1024
 MAX_DB_AGE = timedelta(hours=24)
 CLOCK_SKEW = timedelta(minutes=5)
 STATUS = "DERIVED_QUALIFICATION_EVIDENCE_NOT_PRODUCTION_APPROVAL"
-REPORTS = {
-    "package-build.json",
-    "package-reproduction.json",
-    "runtime-install.json",
-    "runtime-vulnerabilities.json",
-    "artifact-secrets.json",
-    "scanner-qualification.json",
-    "archive-inspection.json",
-}
+ORIGINALS = runpy.run_path(
+    str(Path(__file__).resolve().parents[1] / "src/certweaver/release_originals.py")
+)
+REPORTS = ORIGINALS["ORIGINAL_REPORTS"]
 DATABASE_POLICY = {
     "maximumAgeHours": 24,
     "clockSkewMinutes": 5,
@@ -196,6 +192,8 @@ def export_evidence(
                 "ci/secret-scan.yaml",
                 "scripts/qualify-release.py",
                 "scripts/release-evidence.py",
+                "scripts/retain-release-originals.py",
+                "src/certweaver/release_originals.py",
                 "scripts/check-secret-scanner.py",
                 "scripts/expand-release-assets.py",
                 "scripts/check-release.py",
@@ -241,7 +239,7 @@ def verify_record(
     record: dict, *, directory: Path, root: Path, tag: str, commit: str, now: datetime
 ) -> None:
     if (
-        set(record)
+        (set(record) - {"originalArchiveCustody"})
         != {
             "schemaVersion",
             "status",
@@ -269,6 +267,8 @@ def verify_record(
         or record.get("tag") != tag
     ):
         raise ValueError("Qualification evidence identity/schema mismatch")
+    if "originalArchiveCustody" in record:
+        ORIGINALS["original_archive_custody"](record["originalArchiveCustody"])
     started, finished = timestamp(record.get("startedAt")), timestamp(record.get("finishedAt"))
     if not started <= finished <= now + CLOCK_SKEW or now - finished > MAX_DB_AGE:
         raise ValueError("Qualification evidence chronology/freshness failed")
@@ -299,6 +299,8 @@ def verify_record(
         "ci/secret-scan.yaml",
         "scripts/qualify-release.py",
         "scripts/release-evidence.py",
+        "scripts/retain-release-originals.py",
+        "src/certweaver/release_originals.py",
         "scripts/check-secret-scanner.py",
         "scripts/expand-release-assets.py",
         "scripts/check-release.py",
@@ -335,31 +337,7 @@ def verify_record(
         ):
             raise ValueError("Qualification tool identity mismatch")
     inventory = record["runtimeInventory"]
-    reproduction = record["packageReproducibility"]
-    if (
-        set(reproduction)
-        != {
-            "status",
-            "sourceCommit",
-            "sourceDateEpoch",
-            "artifacts",
-            "freshSourceClone",
-            "freshLockedEnvironment",
-            "independentReviewerApproval",
-        }
-        or reproduction.get("status") != "BYTE_IDENTICAL_PACKAGE_REBUILD_NOT_PRODUCTION_APPROVAL"
-        or reproduction.get("sourceCommit") != commit
-        or type(reproduction.get("sourceDateEpoch")) is not int
-        or reproduction.get("freshSourceClone") is not True
-        or reproduction.get("freshLockedEnvironment") is not True
-        or reproduction.get("independentReviewerApproval") is not False
-        or reproduction.get("artifacts")
-        != {
-            name: sha256(directory / name, MAX_DB_BYTES)
-            for name in (f"certweaver-{tag[1:]}-py3-none-any.whl", f"certweaver-{tag[1:]}.tar.gz")
-        }
-    ):
-        raise ValueError("Retained package reproduction does not match the candidate")
+    ORIGINALS["verify_package_claim"](record)
     if (
         not isinstance(inventory, dict)
         or not inventory

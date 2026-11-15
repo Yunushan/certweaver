@@ -1,0 +1,74 @@
+---
+# Controller-side artifact review only; no Kubernetes API calls.
+- name: Require approved CNI artifact selection
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_cni_authorized | default(false) is sameas true
+      - certweaver_kubeadm_cni_type in ['cilium', 'calico', 'custom']
+      - >-
+        certweaver_kubeadm_cni_stages is defined or
+        (certweaver_kubeadm_cni_manifest_path is defined and
+         certweaver_kubeadm_cni_manifest_sha256 is defined and
+         certweaver_kubeadm_cni_approved_images is defined)
+    fail_msg: CNI review requires an approved manifest and image set.
+
+- name: Select explicitly ordered CNI stages
+  ansible.builtin.set_fact:
+    certweaver_kubeadm_cni_stage_specs: "{{ certweaver_kubeadm_cni_stages }}"
+  when: certweaver_kubeadm_cni_stages is defined
+  no_log: true
+
+- name: Select the legacy single CNI stage
+  ansible.builtin.set_fact:
+    certweaver_kubeadm_cni_stage_specs: >-
+      {{ [{'path': certweaver_kubeadm_cni_manifest_path,
+           'sha256': certweaver_kubeadm_cni_manifest_sha256,
+           'approvedImages': certweaver_kubeadm_cni_approved_images}] }}
+  when: certweaver_kubeadm_cni_stages is not defined
+  no_log: true
+
+- name: Require a bounded ordered list of CNI stages
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_cni_stage_specs is sequence
+      - certweaver_kubeadm_cni_stage_specs is not string
+      - certweaver_kubeadm_cni_stage_specs is not mapping
+      - certweaver_kubeadm_cni_stage_specs | length >= 1
+      - certweaver_kubeadm_cni_stage_specs | length <= 8
+    fail_msg: CNI installation requires one to eight ordered stages.
+
+- name: Require the exact fields for every CNI stage
+  ansible.builtin.assert:
+    that:
+      - item is mapping
+      - item.keys() | list | sort == ['approvedImages', 'path', 'sha256']
+      - item.path is string
+      - item.path | length > 0
+      - item.approvedImages is sequence
+      - item.approvedImages is not string
+      - item.approvedImages is not mapping
+    fail_msg: Each CNI stage requires a path, SHA-256 and reviewed image list.
+  loop: "{{ certweaver_kubeadm_cni_stage_specs }}"
+  no_log: true
+
+- name: Initialize the reviewed CNI stage snapshot
+  ansible.builtin.set_fact:
+    certweaver_kubeadm_cni_reviewed_stages: []
+  no_log: true
+
+- name: Read and verify every CNI stage before any application
+  ansible.builtin.include_tasks: _inspect-stage.yml
+  loop: "{{ certweaver_kubeadm_cni_stage_specs }}"
+  loop_control:
+    loop_var: certweaver_cni_stage_spec
+  no_log: true
+
+- name: Require reviewed images and verify CRDs precede the resources that use them
+  ansible.builtin.assert:
+    that:
+      - >-
+        certweaver_kubeadm_cni_reviewed_stages | map(attribute='images') |
+        map('length') | sum > 0
+      - certweaver_kubeadm_cni_reviewed_stages | certweaver_validate_cni_stage_order
+    fail_msg: CNI stages require reviewed pod images and must define custom resources in dependency order.
+  no_log: true

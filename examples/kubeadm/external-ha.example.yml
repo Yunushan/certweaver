@@ -1,0 +1,16 @@
+# Topology example. Replace reserved addresses, the API name and the artifact values.
+# Add a worker or set allowControlPlaneWorkloads: true before planning provisioning.
+kubernetesVersion: v1.34.0
+nodes:
+  - {name: kubeadm-01, address: 192.0.2.11, role: control-plane, os: rocky-10, sshUser: rocky}
+  - {name: kubeadm-02, address: 192.0.2.12, role: control-plane, os: rocky-10, sshUser: rocky}
+  - {name: kubeadm-03, address: 192.0.2.13, role: control-plane, os: ubuntu-26.04, sshUser: ubuntu}
+podCIDR: 10.244.0.0/16
+serviceCIDR: 10.96.0.0/16
+# Configure the existing TCP load balancer to forward to every control plane on port 6443.
+loadBalancer: {type: external, endpoint: api.example.invalid, port: 6443}
+criSocket: unix:///run/containerd/containerd.sock
+cni:
+  type: custom
+  manifest: /replace/with/verified-cni-manifest.yaml
+  sha256: '0000000000000000000000000000000000000000000000000000000000000000'

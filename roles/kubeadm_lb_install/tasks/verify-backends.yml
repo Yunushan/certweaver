@@ -1,0 +1,16 @@
+---
+- name: Verify the approved API backend pool reports HTTPS readiness
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -c
+      - "{{ lookup('ansible.builtin.file', role_path + '/files/verify-backends.py') }}"
+    stdin: >-
+      {{ dict(groups['kubeadm_control_planes'] | zip(groups['kubeadm_control_planes'] |
+           map('extract', hostvars, 'certweaver_kubeadm_expected_address'))) | to_json }}
+    stdin_add_newline: false
+  register: certweaver_kubeadm_backend_probe
+  changed_when: false
+  retries: 5
+  delay: 3
+  until: certweaver_kubeadm_backend_probe.rc == 0

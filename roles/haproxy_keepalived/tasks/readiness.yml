@@ -1,0 +1,29 @@
+---
+- name: Require managed RKE2 HAProxy and an approved probe identity
+  ansible.builtin.assert:
+    that:
+      - certweaver_mode == 'rke2-ha'
+      - certweaver_load_balancer_enabled is sameas true
+      - certweaver_load_balancer_colocated is sameas true
+      - certweaver_haproxy_readiness_recheck | default(false) or
+        ansible_play_hosts_all | sort == groups['cluster_servers'] | sort
+      - inventory_hostname is match('^[a-z0-9][a-z0-9-]{0,45}\Z')
+      - certweaver_haproxy_api_readiness.serverName is match('^[a-z0-9][a-z0-9.-]{0,251}[a-z0-9]\Z')
+      - certweaver_haproxy_api_readiness.serverCaSHA256 is match('^[a-f0-9]{64}\Z')
+      - certweaver_haproxy_api_readiness.clientCaSHA256 is match('^[a-f0-9]{64}\Z')
+      - certweaver_haproxy_readiness_client_sha256 is match('^[a-f0-9]{64}\Z')
+    fail_msg: The HTTPS readiness policy requires reviewed identities and the complete managed RKE2 fleet.
+
+- name: Validate reviewed CA and client files already provisioned on this proxy
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -c
+      - "{{ lookup('ansible.builtin.file', role_path + '/files/verify-readiness.py') }}"
+      - "{{ inventory_hostname }}"
+      - "{{ certweaver_haproxy_api_readiness.serverCaSHA256 }}"
+      - "{{ certweaver_haproxy_api_readiness.clientCaSHA256 }}"
+      - "{{ certweaver_haproxy_readiness_client_sha256 }}"
+  changed_when: false
+  check_mode: false
+  timeout: 25

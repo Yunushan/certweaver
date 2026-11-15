@@ -1,0 +1,62 @@
+---
+- name: Allocate a private package staging directory
+  ansible.builtin.tempfile:
+    state: directory
+    path: /var/tmp
+    prefix: certweaver-kubeadm-packages-
+  register: certweaver_kubeadm_package_stage
+
+- name: Stage and install exact reviewed packages
+  block:
+    - name: Stage the transaction and host-lock helpers
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "{{ certweaver_kubeadm_package_stage.path }}/{{ item }}"
+        owner: root
+        group: root
+        mode: '0600'
+      loop: [bootstrap.py, install-packages.py]
+
+    - name: Stage exact package payloads
+      ansible.builtin.copy:
+        src: "{{ certweaver_kubeadm_packages.directory }}/{{ item.value.path }}"
+        dest: >-
+          {{ certweaver_kubeadm_package_stage.path }}/{{ item.key }}.{{ 'rpm' if
+          certweaver_kubeadm_expected_os == 'rocky-10' else 'deb' }}
+        owner: root
+        group: root
+        mode: '0600'
+      loop: "{{ certweaver_kubeadm_package_report.packages | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+
+    - name: Run the verified local package transaction under the kubeadm host lock
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - '-E'
+          - '-B'
+          - "{{ certweaver_kubeadm_package_stage.path }}/install-packages.py"
+          - "{{ certweaver_kubeadm_package_stage.path }}"
+        stdin: "{{ certweaver_kubeadm_package_report | to_json }}"
+      register: certweaver_kubeadm_package_transaction
+      changed_when: certweaver_kubeadm_package_transaction.stdout == 'Kubernetes packages prepared'
+  always:
+    - name: Remove the private package staging directory
+      ansible.builtin.file:
+        path: "{{ certweaver_kubeadm_package_stage.path }}"
+        state: absent
+
+- name: Reload service definitions before inspecting the loaded kubelet unit
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  changed_when: false
+
+- name: Verify loaded kubelet service and approved Kubernetes executable versions
+  ansible.builtin.include_role:
+    name: kubeadm_binary_preflight
+  vars:
+    certweaver_kubeadm_binary: /usr/bin/kubeadm
+    certweaver_kubeadm_binary_sha256: "{{ certweaver_kubeadm_package_report.binarySHA256.kubeadm }}"
+    certweaver_kubelet_binary: /usr/bin/kubelet
+    certweaver_kubelet_binary_sha256: "{{ certweaver_kubeadm_package_report.binarySHA256.kubelet }}"

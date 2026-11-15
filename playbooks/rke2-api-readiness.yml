@@ -1,0 +1,103 @@
+---
+- name: Validate the full fleet and observe the installed RKE2 cluster before activation
+  hosts: cluster_servers
+  become: true
+  gather_facts: false
+  strategy: ansible.builtin.linear
+  any_errors_fatal: true
+  tasks:
+    - name: Validate the approved readiness identities on all managed proxies
+      ansible.builtin.import_role:
+        name: haproxy_keepalived
+        tasks_from: readiness.yml
+
+    - name: Verify the VIP and the identity of every existing API backend
+      ansible.builtin.import_role:
+        name: cluster_health
+        tasks_from: rke2-vip.yml
+      vars:
+        certweaver_rke2_bootstrap_proxy_observation: true
+
+    - name: Prove each proxy can authenticate to every ready backend with the approved DNS SAN
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - "{{ lookup('ansible.builtin.file', playbook_dir + '/../roles/haproxy_keepalived/files/verify-readiness.py') }}"
+          - probe
+          - "{{ certweaver_haproxy_api_readiness.serverCaSHA256 }}"
+          - "{{ certweaver_haproxy_readiness_client_sha256 }}"
+          - "{{ hostvars[item].ansible_host }}"
+          - "{{ certweaver_haproxy_api_readiness.serverName }}"
+      loop: "{{ groups['cluster_servers'] }}"
+      changed_when: false
+      timeout: 12
+      when: not ansible_check_mode
+
+- name: Activate and verify authenticated HAProxy checks one proxy at a time
+  hosts: cluster_servers
+  become: true
+  gather_facts: false
+  strategy: ansible.builtin.linear
+  any_errors_fatal: true
+  serial: 1
+  tasks:
+    - name: Recheck the pinned credentials before reading the HAProxy configuration
+      ansible.builtin.import_role:
+        name: haproxy_keepalived
+        tasks_from: readiness.yml
+      vars:
+        certweaver_haproxy_readiness_recheck: true
+
+    - name: Require an installed and running proxy before changing its configuration
+      ansible.builtin.command:
+        argv: [/usr/bin/systemctl, is-active, --quiet, haproxy.service]
+      changed_when: false
+      check_mode: false
+
+    - name: Render the reviewed HAProxy API readiness policy
+      ansible.builtin.import_role:
+        name: haproxy_keepalived
+        tasks_from: configure.yml
+
+    - name: Reload the verified HAProxy config if its checksum is pending
+      ansible.builtin.import_role:
+        name: haproxy_keepalived
+        tasks_from: readiness-reload.yml
+      when: not ansible_check_mode
+
+    - name: Require authenticated health from this proxy before progressing
+      ansible.builtin.import_role:
+        name: cluster_health
+        tasks_from: rke2-proxy-pool.yml
+      when: not ansible_check_mode
+
+    - name: Verify the applied configuration and capture its SHA-256 for this proxy
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - "{{ lookup('ansible.builtin.file', playbook_dir + '/../roles/haproxy_keepalived/files/verify-readiness.py') }}"
+          - applied-config
+          - "{{ certweaver_haproxy_configuration_sha256 }}"
+      register: certweaver_haproxy_applied_configuration
+      changed_when: false
+      timeout: 5
+      when: not ansible_check_mode
+
+    - name: Record the configuration fingerprint and healthy backend pool for this proxy
+      ansible.builtin.debug:
+        msg:
+          proxy: "{{ inventory_hostname }}"
+          configurationSha256: "{{ certweaver_haproxy_applied_configuration.stdout }}"
+          backendPool: "{{ certweaver_rke2_proxy_state.stdout | from_json }}"
+      when: not ansible_check_mode
+
+    - name: Install the configuration-bound backend sampler for the later fault run
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../roles/haproxy_keepalived/files/capture-api-backends.py"
+        dest: /usr/local/sbin/capture-certweaver-api-backends
+        owner: root
+        group: root
+        mode: "0755"
+      when: not ansible_check_mode

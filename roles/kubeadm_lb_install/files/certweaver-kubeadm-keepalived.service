@@ -1,0 +1,23 @@
+[Unit]
+Description=CertWeaver kubeadm floating API address
+After=network-online.target certweaver-kubeadm-haproxy.service
+# Keep VRRP running across independent HAProxy restarts. The tracked service
+# check withdraws the VIP while HAProxy is inactive.
+Wants=network-online.target certweaver-kubeadm-haproxy.service
+
+[Service]
+Type=simple
+RuntimeDirectory=certweaver-kubeadm-keepalived
+RuntimeDirectoryMode=0700
+ExecStart=/usr/sbin/keepalived --dont-fork --log-console --vrrp --use-file=/etc/certweaver/kubeadm-lb/keepalived.conf --pid=%t/certweaver-kubeadm-keepalived/keepalived.pid --vrrp_pid=%t/certweaver-kubeadm-keepalived/vrrp.pid
+Restart=on-failure
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK AF_PACKET
+
+[Install]
+WantedBy=multi-user.target

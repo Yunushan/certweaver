@@ -1,0 +1,128 @@
+---
+- name: Verify the approved API and system networking from all joined nodes
+  hosts: kubeadm_nodes
+  become: false
+  gather_facts: false
+  strategy: ansible.builtin.linear
+  any_errors_fatal: true
+  vars:
+    certweaver_kubeadm_verify_host: "{{ certweaver_kubeadm_expected_endpoint.split(':')[0] }}"
+    certweaver_kubeadm_verify_port: "{{ certweaver_kubeadm_expected_endpoint.split(':')[1] | int }}"
+  tasks:
+    - name: Require a complete fleet and approved API CA
+      ansible.builtin.assert:
+        that:
+          - groups['kubeadm_bootstrap'] | length == 1
+          - ansible_play_hosts_all | sort == groups['kubeadm_nodes'] | sort
+          - certweaver_kubeadm_expected_endpoint is match('^[a-z0-9][a-z0-9.-]*:[1-9][0-9]{0,4}\Z')
+          - certweaver_kubeadm_verify_port <= 65535
+          - certweaver_kubeadm_ca_certificate_sha256 is match('^[0-9a-f]{64}\Z')
+          - certweaver_kubeadm_proxy_mode in ['iptables', 'nftables']
+        fail_msg: The network checks require the full inventory, an approved CA fingerprint and kube-proxy mode.
+
+    - name: Read the bootstrap node public Kubernetes CA
+      ansible.builtin.slurp:
+        src: /etc/kubernetes/pki/ca.crt
+      run_once: true
+      become: true
+      delegate_to: "{{ groups['kubeadm_bootstrap'][0] }}"
+      register: certweaver_kubeadm_public_ca
+      when: not ansible_check_mode
+
+    - name: Verify every resolved IPv4 API endpoint using only the approved CA
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - "{{ lookup('ansible.builtin.file', playbook_dir + '/../roles/kubeadm_api_health/files/verify-endpoint.py') }}"
+        stdin: >-
+          {{ {'host': certweaver_kubeadm_verify_host, 'port': certweaver_kubeadm_verify_port,
+              'caPEM': certweaver_kubeadm_public_ca.content,
+              'caSHA256': certweaver_kubeadm_ca_certificate_sha256,
+              'direct': groups['kubeadm_control_planes'] | length == 1,
+              'nodeAddresses': groups['kubeadm_nodes'] |
+                map('extract', hostvars, 'certweaver_kubeadm_expected_address') | list,
+              'clusterNetworks': [certweaver_kubeadm_pod_cidr, certweaver_kubeadm_service_cidr]} | to_json }}
+        stdin_add_newline: false
+      register: certweaver_kubeadm_tls_probe
+      changed_when: false
+      retries: 4
+      delay: 3
+      until: certweaver_kubeadm_tls_probe.rc == 0
+      when: not ansible_check_mode
+
+    - name: Verify managed load balancing on every control plane
+      become: true
+      when:
+        - not ansible_check_mode
+        - certweaver_kubeadm_endpoint_type | default('none') == 'managed'
+        - inventory_hostname in groups['kubeadm_control_planes']
+      block:
+        - name: Require both dedicated load-balancer services to be active
+          ansible.builtin.command:
+            argv: [/usr/bin/systemctl, is-active, --quiet, "{{ item }}"]
+          loop:
+            - certweaver-kubeadm-haproxy.service
+            - certweaver-kubeadm-keepalived.service
+          changed_when: false
+
+        - name: Inspect the installed readiness configuration and CA
+          ansible.builtin.stat:
+            path: "/etc/certweaver/kubeadm-lb/{{ item.name }}"
+            follow: false
+            checksum_algorithm: sha256
+          loop:
+            - name: haproxy.cfg
+              sha256: "{{ certweaver_kubeadm_lb_ready_config | hash('sha256') }}"
+            - name: api-ca.crt
+              sha256: "{{ certweaver_kubeadm_public_ca.content | b64decode | hash('sha256') }}"
+          register: kubeadm_lb_readiness_files
+
+        - name: Require the installed proxy configuration and CA to retain their approved contents
+          ansible.builtin.assert:
+            that:
+              - item.stat.isreg | default(false)
+              - item.stat.uid == 0
+              - item.stat.nlink == 1
+              - item.stat.mode == '0644'
+              - item.stat.checksum == item.item.sha256
+          loop: "{{ kubeadm_lb_readiness_files.results }}"
+          loop_control:
+            label: "{{ item.item.name }}"
+
+        - name: Verify the live managed API backend pool on this proxy
+          ansible.builtin.include_role:
+            name: kubeadm_lb_install
+            tasks_from: verify-backends.yml
+
+    - name: Verify the running kube-proxy reports the approved mode on this node
+      ansible.builtin.uri:
+        url: http://127.0.0.1:10249/proxyMode
+        method: GET
+        return_content: true
+        follow_redirects: none
+        use_proxy: false
+        use_netrc: false
+        timeout: 3
+      register: certweaver_kubeadm_proxy_probe
+      retries: 4
+      delay: 3
+      failed_when: >-
+        certweaver_kubeadm_proxy_probe.status | default(0) != 200 or
+        certweaver_kubeadm_proxy_probe.content | default('') != certweaver_kubeadm_proxy_mode
+      until: certweaver_kubeadm_proxy_probe is succeeded
+      when: not ansible_check_mode
+
+    - name: Query the approved CoreDNS Service over UDP and TCP
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - "{{ lookup('ansible.builtin.file', playbook_dir + '/../roles/kubeadm_api_health/files/verify-dns.py') }}"
+          - "{{ certweaver_kubeadm_service_cidr }}"
+      register: certweaver_kubeadm_dns_probe
+      changed_when: false
+      retries: 4
+      delay: 3
+      until: certweaver_kubeadm_dns_probe.rc == 0
+      when: not ansible_check_mode

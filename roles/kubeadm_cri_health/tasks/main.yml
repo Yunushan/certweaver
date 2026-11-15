@@ -1,0 +1,55 @@
+---
+- name: Require the approved pinned CRI client
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_crictl_path is defined
+      - certweaver_kubeadm_crictl_sha256 is defined
+      - certweaver_kubeadm_cri_socket is defined
+    fail_msg: A pinned CRI client and approved local runtime endpoint are required.
+
+- name: Check the approved CRI runtime before mutation
+  when: not ansible_check_mode
+  block:
+    - name: Create a temporary CRI verifier
+      ansible.builtin.tempfile:
+        state: file
+        path: /run
+        prefix: certweaver-cri-verifier-
+      register: certweaver_kubeadm_cri_verifier
+
+    - name: Stage the CRI verifier
+      ansible.builtin.copy:
+        src: verify-cri.py
+        dest: "{{ certweaver_kubeadm_cri_verifier.path }}"
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Check the runtime readiness condition
+      ansible.builtin.command:
+        argv: [/usr/bin/python3, "{{ certweaver_kubeadm_cri_verifier.path }}"]
+        stdin: >-
+          {{ {'crictl': certweaver_kubeadm_crictl_path,
+              'sha256': certweaver_kubeadm_crictl_sha256,
+              'endpoint': certweaver_kubeadm_cri_socket} |
+              combine({'images': {'policy': certweaver_kubeadm_images,
+                 'kubeadm': certweaver_kubeadm_binary,
+                 'kubeadmSHA256': certweaver_kubeadm_binary_sha256,
+                 'version': certweaver_kubeadm_expected_version,
+                 'controlPlane': certweaver_kubeadm_expected_role == 'control-plane'}}
+               if certweaver_kubeadm_images is defined and
+                  (certweaver_kubeadm_verify_images | default(true)) else {}) | to_json }}
+        stdin_add_newline: false
+      changed_when: false
+      no_log: "{{ certweaver_kubeadm_images is not defined or not (certweaver_kubeadm_verify_images | default(true)) }}"
+  always:
+    - name: Remove the temporary CRI verifier
+      ansible.builtin.file:
+        path: "{{ certweaver_kubeadm_cri_verifier.path }}"
+        state: absent
+      when: certweaver_kubeadm_cri_verifier.path is defined
+
+- name: Explain CRI check mode limitations
+  ansible.builtin.debug:
+    msg: Check mode does not probe CRI readiness.
+  when: ansible_check_mode

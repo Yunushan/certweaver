@@ -1,0 +1,188 @@
+---
+# This role reads host state only. It never changes firewall, swap, packages or sysctls.
+- name: Require the approved managed load-balancer inputs
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_lb_profile is mapping
+      - certweaver_kubeadm_expected_role == 'control-plane'
+      - certweaver_kubeadm_lb_haproxy_sha256 is match('^[0-9a-f]{64}$')
+      - certweaver_kubeadm_lb_keepalived_sha256 is match('^[0-9a-f]{64}$')
+      - certweaver_kubeadm_lb_interface is match('^[A-Za-z0-9_.-]{1,15}$')
+    fail_msg: Managed load balancing requires a validated profile and pinned installed binaries.
+
+- name: Recheck the fresh host platform and address
+  ansible.builtin.include_role:
+    name: kubeadm_preflight
+  when: not (certweaver_kubeadm_preparation_inspection | default(false))
+
+- name: Render the approved managed load-balancer configuration
+  ansible.builtin.set_fact:
+    certweaver_kubeadm_lb_rendered: >-
+      {{ certweaver_kubeadm_lb_profile | to_json | certweaver_render_kubeadm_lb(inventory_hostname) }}
+
+- name: Bind the host address and interface to the approved profile
+  ansible.builtin.assert:
+    that:
+      - >-
+        (certweaver_kubeadm_lb_profile.nodes | selectattr('name', 'equalto', inventory_hostname) |
+        selectattr('address', 'equalto', certweaver_kubeadm_expected_address) | list | length) == 1
+      - >-
+        certweaver_kubeadm_expected_endpoint ==
+        certweaver_kubeadm_lb_profile.loadBalancer.endpoint + ':' +
+        (certweaver_kubeadm_lb_profile.loadBalancer.port | string)
+      - >-
+        certweaver_kubeadm_lb_interface ==
+        ((certweaver_kubeadm_lb_profile.nodes | selectattr('name', 'equalto', inventory_hostname) |
+        first).get('lbInterface', certweaver_kubeadm_lb_profile.loadBalancer.interface))
+    fail_msg: Managed load-balancer host identity does not match the approved topology.
+
+- name: Inspect the approved interface and IPv4 addresses
+  ansible.builtin.command:
+    argv: [ip, -j, -4, address, show, dev, "{{ certweaver_kubeadm_lb_interface }}"]
+  register: certweaver_kubeadm_lb_addresses
+  changed_when: false
+  check_mode: false
+
+- name: Require the approved node address and VIP subnet on the selected interface
+  ansible.builtin.assert:
+    that:
+      - (certweaver_kubeadm_lb_addresses.stdout | from_json) | length == 1
+      - >-
+        ((certweaver_kubeadm_lb_addresses.stdout | from_json)[0].addr_info |
+        selectattr('local', 'equalto', certweaver_kubeadm_expected_address) |
+        selectattr('prefixlen', 'equalto', certweaver_kubeadm_lb_profile.loadBalancer.vipPrefix) |
+        list | length) == 1
+    fail_msg: The approved address and prefix are not assigned to the selected interface.
+
+- name: Read the existing nonlocal bind setting
+  ansible.builtin.command:
+    argv: [sysctl, -n, net.ipv4.ip_nonlocal_bind]
+  register: certweaver_kubeadm_lb_nonlocal_bind
+  changed_when: false
+  check_mode: false
+
+- name: Require the nonlocal bind prerequisite without changing it
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_lb_nonlocal_bind.stdout | trim == '1'
+    fail_msg: Configure and review net.ipv4.ip_nonlocal_bind before managed load balancing.
+
+- name: Inspect pinned installed load-balancer executables
+  ansible.builtin.stat:
+    path: "{{ item.path }}"
+    follow: false
+    checksum_algorithm: sha256
+  loop:
+    - {path: /usr/sbin/haproxy, sha256: "{{ certweaver_kubeadm_lb_haproxy_sha256 }}"}
+    - {path: /usr/sbin/keepalived, sha256: "{{ certweaver_kubeadm_lb_keepalived_sha256 }}"}
+  register: certweaver_kubeadm_lb_binaries
+
+- name: Require root-owned executable files matching the approved digests
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists
+      - item.stat.isreg | default(false)
+      - not (item.stat.islnk | default(true))
+      - item.stat.uid == 0
+      - item.stat.mode in ['0700', '0750', '0755']
+      - item.stat.nlink == 1
+      - item.stat.checksum == item.item.sha256
+    fail_msg: An installed load-balancer executable is missing or does not match its pin.
+  loop: "{{ certweaver_kubeadm_lb_binaries.results }}"
+
+- name: Inspect system executable directories
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: false
+  loop: [/usr, /usr/bin, /usr/sbin]
+  register: certweaver_kubeadm_lb_binary_dirs
+
+- name: Require root-owned non-writable executable directories
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists
+      - item.stat.isdir | default(false)
+      - not (item.stat.islnk | default(true))
+      - item.stat.uid == 0
+      - item.stat.mode in ['0700', '0750', '0755']
+    fail_msg: Load-balancer executable directories are unsafe.
+  loop: "{{ certweaver_kubeadm_lb_binary_dirs.results }}"
+
+- name: Inspect the Keepalived health-check executable
+  ansible.builtin.stat:
+    path: /usr/bin/systemctl
+    follow: false
+  register: certweaver_kubeadm_lb_systemctl
+
+- name: Require a safe systemctl for the Keepalived health check
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_lb_systemctl.stat.exists
+      - certweaver_kubeadm_lb_systemctl.stat.isreg | default(false)
+      - not (certweaver_kubeadm_lb_systemctl.stat.islnk | default(true))
+      - certweaver_kubeadm_lb_systemctl.stat.uid == 0
+      - certweaver_kubeadm_lb_systemctl.stat.mode in ['0700', '0750', '0755']
+      - certweaver_kubeadm_lb_systemctl.stat.nlink == 1
+    fail_msg: The Keepalived health-check executable is missing or unsafe.
+
+- name: Inspect the CertWeaver configuration parent
+  ansible.builtin.stat:
+    path: /etc/certweaver
+    follow: false
+  register: certweaver_kubeadm_lb_parent
+
+- name: Refuse an unsafe pre-existing configuration parent
+  ansible.builtin.assert:
+    that:
+      - >-
+        not certweaver_kubeadm_lb_parent.stat.exists or
+        (certweaver_kubeadm_lb_parent.stat.isdir | default(false) and
+         not (certweaver_kubeadm_lb_parent.stat.islnk | default(true)) and
+         certweaver_kubeadm_lb_parent.stat.uid == 0 and
+         certweaver_kubeadm_lb_parent.stat.mode == '0755')
+    fail_msg: Existing CertWeaver configuration parent is unsafe.
+
+- name: Check for existing dedicated load-balancer files
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: false
+  loop:
+    - /etc/certweaver/kubeadm-lb
+    - /etc/systemd/system/certweaver-kubeadm-haproxy.service
+    - /etc/systemd/system/certweaver-kubeadm-keepalived.service
+  register: certweaver_kubeadm_lb_existing_files
+
+- name: Refuse to adopt existing load-balancer state
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_lb_existing_files.results | selectattr('stat.exists') | list | length == 0
+    fail_msg: Existing dedicated load-balancer files require a separately reviewed recovery.
+
+- name: Check for active conflicting load-balancer services
+  ansible.builtin.command:
+    argv: [systemctl, is-active, --quiet, "{{ item }}"]
+  loop: [haproxy.service, keepalived.service, certweaver-kubeadm-haproxy.service, certweaver-kubeadm-keepalived.service]
+  register: certweaver_kubeadm_lb_service_status
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Refuse active or uninspectable load-balancer services
+  ansible.builtin.assert:
+    that:
+      - item.rc in [3, 4]
+    fail_msg: A load-balancer service is active or its state cannot be inspected.
+  loop: "{{ certweaver_kubeadm_lb_service_status.results }}"
+
+- name: Inspect the proposed HAProxy listening port
+  ansible.builtin.command:
+    argv: [ss, -H, -ltn, sport, '=', ":{{ certweaver_kubeadm_lb_profile.loadBalancer.port }}"]
+  register: certweaver_kubeadm_lb_port_status
+  changed_when: false
+  check_mode: false
+
+- name: Require the proposed HAProxy port to be unused
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_lb_port_status.stdout | trim | length == 0
+    fail_msg: The proposed HAProxy port is already in use.

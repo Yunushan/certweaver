@@ -23,7 +23,7 @@ vrrp_instance CERTWEAVER_VIP {
 
     authentication {
         auth_type PASS
-        auth_pass {{ lookup('ansible.builtin.file', certweaver_keepalived_auth_file) | trim | truncate(8, true, '') }}
+        auth_pass {{ certweaver_keepalived_auth[:8] }}
     }
 
     unicast_src_ip {{ ansible_host }}

@@ -1,0 +1,33 @@
+# Documentation fixture only: replace every example address and artifact value.
+# This profile is for the read-only preflight inventory command, not deployment.
+kubernetesVersion: v1.34.0
+nodes:
+  - name: kubeadm-01
+    address: 192.0.2.11
+    role: control-plane
+    os: rocky-10
+    sshUser: rocky
+    sshPort: 22
+  - name: kubeadm-02
+    address: 192.0.2.12
+    role: control-plane
+    os: rocky-10
+    sshUser: rocky
+    sshPort: 22
+  - name: kubeadm-03
+    address: 192.0.2.13
+    role: control-plane
+    os: ubuntu-26.04
+    sshUser: ubuntu
+    sshPort: 22
+podCIDR: 10.244.0.0/16
+serviceCIDR: 10.96.0.0/16
+loadBalancer:
+  type: external
+  endpoint: api.example.invalid
+  port: 6443
+criSocket: unix:///run/containerd/containerd.sock
+cni:
+  type: custom
+  manifest: /replace/with/verified-cni-manifest.yaml
+  sha256: '0000000000000000000000000000000000000000000000000000000000000000'

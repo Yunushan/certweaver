@@ -19,6 +19,7 @@ MAX_ARCHIVE_BYTES = 128 * 1024 * 1024
 MAX_EXECUTABLE_BYTES = 256 * 1024 * 1024
 MAX_EXPANDED_BYTES = 512 * 1024 * 1024
 REPOSITORIES = {
+    "age": "FiloSottile/age",
     "trivy": "aquasecurity/trivy",
     "syft": "anchore/syft",
     "helm": "helm/helm",
@@ -55,6 +56,8 @@ def tool_record(root: Path, name: str) -> dict:
             if name == "helm"
             else f"etcd-{record['version']}-linux-amd64/etcd"
             if name == "etcd"
+            else "age/age"
+            if name == "age"
             else name
         )
         or not re.fullmatch(r"v\d+\.\d+\.\d+", record["version"])
@@ -66,10 +69,10 @@ def tool_record(root: Path, name: str) -> dict:
         source_allowed = url.netloc == "dl.k8s.io" and url.path == (
             f"/release/{record['version']}/bin/linux/amd64/kube-apiserver"
         )
-    elif name == "etcd":
+    elif name in {"age", "etcd"}:
         source_allowed = url.netloc == "github.com" and url.path == (
-            f"/etcd-io/etcd/releases/download/{record['version']}/"
-            f"etcd-{record['version']}-linux-amd64.tar.gz"
+            f"/{REPOSITORIES[name]}/releases/download/{record['version']}/"
+            f"{name}-{record['version']}-linux-amd64.tar.gz"
         )
     else:
         source_allowed = (

@@ -1,0 +1,20 @@
+---
+- name: Render HAProxy configuration
+  ansible.builtin.set_fact:
+    certweaver_haproxy_rendered_configuration: >-
+      {{ lookup('ansible.builtin.template', role_path + '/templates/haproxy.cfg.j2') }}
+
+- name: Fingerprint the controller-rendered HAProxy configuration
+  ansible.builtin.set_fact:
+    certweaver_haproxy_configuration_sha256: "{{ certweaver_haproxy_rendered_configuration | hash('sha256') }}"
+
+- name: Install the rendered HAProxy configuration
+  ansible.builtin.copy:
+    content: "{{ certweaver_haproxy_rendered_configuration }}"
+    dest: /etc/haproxy/haproxy.cfg
+    owner: root
+    group: root
+    mode: "0640"
+    validate: /usr/sbin/haproxy -c -f %s
+  register: certweaver_haproxy_configuration
+  notify: Restart HAProxy

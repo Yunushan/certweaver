@@ -1,0 +1,24 @@
+---
+- name: Require a complete approved topology
+  ansible.builtin.assert:
+    that:
+      - groups['kubeadm_bootstrap'] | length == 1
+      - inventory_hostname in groups['kubeadm_control_planes']
+      - certweaver_kubeadm_expected_role == 'control-plane'
+      - certweaver_kubeadm_expected_server == 'https://' + certweaver_kubeadm_expected_endpoint
+      - certweaver_etcd_expected_members is mapping
+      - certweaver_kubeadm_cni_agent is mapping
+      - certweaver_etcd_expected_members.keys() | sort == groups['kubeadm_control_planes'] | sort
+      - >
+        (groups['kubeadm_control_planes'] + groups['kubeadm_workers'] | default([])) | sort ==
+        groups['kubeadm_nodes'] | sort
+    fail_msg: Fleet verification requires the approved complete kubeadm topology.
+
+- name: Check each expected etcd member against inventory
+  ansible.builtin.assert:
+    that:
+      - >
+        certweaver_etcd_expected_members[item] ==
+        'https://' + hostvars[item].certweaver_kubeadm_expected_address + ':2379'
+    fail_msg: Etcd members must match approved control-plane identities and addresses.
+  loop: "{{ groups['kubeadm_control_planes'] }}"

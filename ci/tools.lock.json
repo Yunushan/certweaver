@@ -2,6 +2,14 @@
   "schemaVersion": 1,
   "platform": "linux-amd64",
   "tools": {
+    "age": {
+      "repository": "FiloSottile/age",
+      "version": "v1.3.2",
+      "url": "https://github.com/FiloSottile/age/releases/download/v1.3.2/age-v1.3.2-linux-amd64.tar.gz",
+      "archiveSha256": "cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10",
+      "executableSha256": "eb7dd1b518f0a307c99cd97782623c5321da049154b04acd2d98d21aa7bc9b2c",
+      "member": "age/age"
+    },
     "trivy": {
       "repository": "aquasecurity/trivy",
       "version": "v0.76.1",

@@ -2,6 +2,7 @@
   ansible.builtin.systemd:
     name: haproxy
     state: restarted
+  when: certweaver_haproxy_api_readiness is not defined
 
 - name: Restart Keepalived
   ansible.builtin.systemd:

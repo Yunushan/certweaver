@@ -1,0 +1,16 @@
+---
+- name: Read this reviewed CNI stage on the controller
+  ansible.builtin.set_fact:
+    certweaver_cni_stage_content: >-
+      {{ lookup('ansible.builtin.file', certweaver_cni_stage_spec.path, rstrip=False) }}
+  no_log: true
+
+- name: Verify and snapshot this CNI stage
+  ansible.builtin.set_fact:
+    certweaver_kubeadm_cni_reviewed_stages: >-
+      {{ certweaver_kubeadm_cni_reviewed_stages +
+         [{'manifest': certweaver_cni_stage_content, 'sha256': certweaver_cni_stage_spec.sha256} |
+          combine(certweaver_kubeadm_cni_type | certweaver_inspect_cni_artifact(
+            certweaver_cni_stage_content, certweaver_cni_stage_spec.sha256,
+            certweaver_cni_stage_spec.approvedImages, true))] }}
+  no_log: true

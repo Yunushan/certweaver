@@ -1,0 +1,9 @@
+---
+- name: Inspect candidate kubeadm nodes without changing them
+  hosts: kubeadm_nodes
+  become: true
+  gather_facts: true
+  strategy: ansible.builtin.linear
+  any_errors_fatal: true
+  roles:
+    - role: kubeadm_preflight

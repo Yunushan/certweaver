@@ -1,0 +1,61 @@
+---
+- name: Verify baseline tools on each node before package or runtime changes
+  vars:
+    certweaver_kubeadm_baseline_tools:
+      - name: kubeadm
+        path: "{{ certweaver_kubeadm_binary }}"
+        sha256: "{{ certweaver_kubeadm_binary_sha256 }}"
+      - name: kubelet
+        path: "{{ certweaver_kubelet_binary }}"
+        sha256: "{{ certweaver_kubelet_binary_sha256 }}"
+      - name: kubectl
+        path: "{{ certweaver_kubectl_path }}"
+        sha256: "{{ certweaver_kubectl_sha256 }}"
+      - name: crictl
+        path: "{{ certweaver_kubeadm_crictl_path }}"
+        sha256: "{{ certweaver_kubeadm_crictl_sha256 }}"
+    certweaver_kubeadm_observer_tools:
+      - name: etcdctl
+        path: "{{ certweaver_etcdctl_path }}"
+        sha256: "{{ certweaver_etcdctl_sha256 }}"
+      - name: openssl
+        path: "{{ certweaver_openssl_path }}"
+        sha256: "{{ certweaver_openssl_sha256 }}"
+  block:
+    - name: Select the tools supplied by the host baseline
+      ansible.builtin.set_fact:
+        certweaver_kubeadm_host_tools: >-
+          {{ ([] if certweaver_kubeadm_packages is defined else certweaver_kubeadm_baseline_tools) +
+             (certweaver_kubeadm_observer_tools if inventory_hostname in groups['kubeadm_bootstrap'] else []) }}
+
+    - name: Read pinned tool file identities without following symbolic links
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+        follow: false
+        checksum_algorithm: sha256
+        get_mime: false
+        get_attributes: false
+      loop: "{{ certweaver_kubeadm_host_tools }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: certweaver_kubeadm_host_tool_stats
+
+    - name: Require root-owned executable tools matching the approved digests
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+          - item.stat.isreg | default(false)
+          - not (item.stat.islnk | default(true))
+          - item.stat.uid == 0
+          - item.stat.mode is match('^[0-7][1357][0145][0145]$')
+          - item.stat.nlink == 1
+          - item.stat.checksum == item.item.sha256
+        fail_msg: A required baseline tool is missing, unsafe, or differs from its approved digest.
+      loop: "{{ certweaver_kubeadm_host_tool_stats.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+
+- name: Inspect the loaded kubelet unit and verify preinstalled Kubernetes executables
+  ansible.builtin.include_role:
+    name: kubeadm_binary_preflight
+  when: certweaver_kubeadm_packages is not defined

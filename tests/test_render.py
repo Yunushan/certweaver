@@ -21,6 +21,22 @@ def test_inventory_groups_bootstrap_and_joiners() -> None:
     assert inventory["all"]["vars"]["certweaver_rke2_etcd_s3_enabled"] is True
 
 
+@pytest.mark.parametrize("operator_count", [1, 3])
+def test_existing_cluster_charts_are_placed_on_one_operator(operator_count: int) -> None:
+    config = load_config(project_root() / "examples/configs/existing-kubernetes.yml")
+    config["spec"]["platform"]["nodes"] = [
+        {"name": f"operator-{number}", "address": f"192.0.2.{number}"}
+        for number in range(1, operator_count + 1)
+    ]
+    children = inventory_from_config(config)["all"]["children"]
+    assert list(children["cluster_bootstrap"]["hosts"]) == ["operator-1"]
+    hosts = children["pki_linux"]["hosts"]
+    assert len(hosts) == operator_count
+    assert "cert-manager" in hosts["operator-1"]["certweaver_enabled_adapters"]
+    for number in range(2, operator_count + 1):
+        assert "cert-manager" not in hosts[f"operator-{number}"]["certweaver_enabled_adapters"]
+
+
 def test_plan_includes_all_enabled_adapters() -> None:
     config = load_config(project_root() / "config" / "certweaver.example.yml")
     plan = "\n".join(execution_plan(config))

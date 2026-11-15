@@ -1,0 +1,34 @@
+---
+- name: Require a containerd bundle, local socket and pinned CRI client
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_runtime_bundle is mapping
+      - certweaver_kubeadm_runtime_bundle.keys() | list | sort == ['architecture', 'directory', 'pins']
+      - certweaver_kubeadm_runtime_bundle.architecture == ansible_facts.architecture
+      - certweaver_kubeadm_runtime_bundle.directory is string
+      - certweaver_kubeadm_runtime_bundle.directory is match('^/[A-Za-z0-9_./-]+$')
+      - "'..' not in certweaver_kubeadm_runtime_bundle.directory.split('/')"
+      - certweaver_kubeadm_cri_socket == 'unix:///run/containerd/containerd.sock'
+      - >-
+        certweaver_kubeadm_package_report is defined or
+        (certweaver_kubeadm_crictl_path is defined and
+         certweaver_kubeadm_crictl_path is match('^/[A-Za-z0-9_./-]+$') and
+         '..' not in certweaver_kubeadm_crictl_path.split('/') and
+         certweaver_kubeadm_crictl_sha256 is defined and
+         certweaver_kubeadm_crictl_sha256 is match('^[0-9a-f]{64}$'))
+    fail_msg: The managed runtime requires a native-architecture controller bundle and pinned local CRI client.
+
+- name: Verify the reviewed runtime bundle on the controller
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_playbook_python }}"
+      - "{{ (role_path ~ '/files/prepare-runtime.py') | realpath }}"
+      - review
+      - "{{ certweaver_kubeadm_runtime_bundle.directory }}"
+      - "{{ certweaver_kubeadm_expected_os }}"
+      - "{{ certweaver_kubeadm_runtime_bundle.architecture }}"
+    stdin: "{{ certweaver_kubeadm_runtime_bundle.pins | to_json }}"
+  delegate_to: localhost
+  become: false
+  changed_when: false
+  check_mode: false

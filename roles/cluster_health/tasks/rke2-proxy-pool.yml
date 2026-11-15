@@ -1,0 +1,24 @@
+---
+- name: Read the complete API backend pool from this proxy
+  ansible.builtin.command:
+    argv: >-
+      {{ ['/usr/local/sbin/capture-certweaver-api-backends', '--observer', inventory_hostname]
+         + (['--backend'] | product(groups['cluster_servers']) | flatten) }}
+  register: certweaver_rke2_proxy_state
+  changed_when: false
+  retries: 7
+  delay: 3
+  until:
+    - certweaver_rke2_proxy_state.rc == 0
+    - certweaver_rke2_proxy_backends | length == groups['cluster_servers'] | length
+    - >-
+      certweaver_rke2_proxy_backends | selectattr('routingStatus', 'equalto', 'UP') |
+      selectattr('lastCheckStatus', 'match', '^(?:\* )?L7OK$') | list | length ==
+      groups['cluster_servers'] | length
+  vars:
+    certweaver_rke2_proxy_backends:
+      "{{ (certweaver_rke2_proxy_state.stdout | from_json).backends }}"
+
+- name: Report the functional API backend observations from this proxy
+  ansible.builtin.debug:
+    msg: "{{ certweaver_rke2_proxy_state.stdout | from_json }}"

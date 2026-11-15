@@ -1,0 +1,9 @@
+---
+- name: Verify the CoreDNS, kube-proxy and CNI rollouts
+  ansible.builtin.include_tasks: main.yml
+  vars:
+    certweaver_kubeadm_health_node: "{{ inventory_hostname }}"
+    certweaver_kubeadm_health_address: "{{ certweaver_kubeadm_expected_address }}"
+    certweaver_kubeadm_health_phase: ready
+    certweaver_kubeadm_system_network_nodes: "{{ groups['kubeadm_nodes'] | sort }}"
+    certweaver_kubeadm_network_rollout_agent: "{{ certweaver_kubeadm_cni_agent }}"

@@ -1,0 +1,69 @@
+---
+# Internal building block; its prototype orchestration is not deployment-qualified.
+- name: Require the approved API and node identity
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_api_kubectl_path is defined or certweaver_kubectl_path is defined
+      - certweaver_kubeadm_api_kubectl_sha256 is defined or certweaver_kubectl_sha256 is defined
+      - certweaver_kubeadm_expected_server is defined
+      - certweaver_kubeadm_ca_certificate_sha256 is defined
+      - certweaver_kubeadm_health_node is defined
+      - certweaver_kubeadm_health_address is defined
+      - certweaver_kubeadm_expected_version is defined
+      - certweaver_kubeadm_expected_role in ['worker', 'control-plane']
+      - certweaver_kubeadm_health_phase in ['registered', 'ready']
+    fail_msg: API health requires a pinned client and approved cluster and node identity.
+
+- name: Verify authenticated API and node identity
+  when: not ansible_check_mode
+  block:
+    - name: Create a temporary API verifier
+      ansible.builtin.tempfile:
+        state: file
+        path: /run
+        prefix: certweaver-api-verifier-
+      register: certweaver_kubeadm_api_verifier
+
+    - name: Stage the API verifier
+      ansible.builtin.copy:
+        src: verify-api.py
+        dest: "{{ certweaver_kubeadm_api_verifier.path }}"
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Check authenticated API, cluster identity and node state
+      ansible.builtin.command:
+        argv: [/usr/bin/python3, "{{ certweaver_kubeadm_api_verifier.path }}"]
+        stdin: >-
+          {{ {'kubectl': certweaver_kubeadm_api_kubectl_path | default(certweaver_kubectl_path),
+              'kubectlSHA256': certweaver_kubeadm_api_kubectl_sha256 | default(certweaver_kubectl_sha256),
+              'server': certweaver_kubeadm_expected_server,
+              'caCertificateSHA256': certweaver_kubeadm_ca_certificate_sha256,
+              'node': certweaver_kubeadm_health_node, 'address': certweaver_kubeadm_health_address,
+              'version': certweaver_kubeadm_expected_version, 'role': certweaver_kubeadm_expected_role,
+              'phase': certweaver_kubeadm_health_phase,
+              'directBackend': certweaver_kubeadm_direct_backend | default(false)} |
+              combine({'observeUploadSecret': certweaver_kubeadm_observe_upload_secret | default(false)}) |
+              combine({'systemNetworkNodes': certweaver_kubeadm_system_network_nodes,
+                       'systemPodCIDR': certweaver_kubeadm_pod_cidr,
+                       'systemServiceCIDR': certweaver_kubeadm_service_cidr}
+                      if certweaver_kubeadm_system_network_nodes is defined else {}) |
+              combine({'cniAgent': certweaver_kubeadm_network_rollout_agent}
+                      if certweaver_kubeadm_network_rollout_agent is defined else {}) |
+              combine({'cleanup': certweaver_kubeadm_cleanup_request}
+                      if certweaver_kubeadm_cleanup_request is defined else {}) | to_json }}
+        stdin_add_newline: false
+      register: certweaver_kubeadm_api_health_result
+      retries: "{{ 0 if certweaver_kubeadm_cleanup_request is defined else 12 }}"
+      delay: 5
+      until: certweaver_kubeadm_api_health_result.rc == 0
+      changed_when: certweaver_kubeadm_api_health_result.stdout == 'Revoked approved join credentials'
+      no_log: true
+
+  always:
+    - name: Remove the temporary API verifier
+      ansible.builtin.file:
+        path: "{{ certweaver_kubeadm_api_verifier.path }}"
+        state: absent
+      when: certweaver_kubeadm_api_verifier.path is defined

@@ -1,0 +1,117 @@
+---
+# This role only observes. It deliberately does not adopt an existing cluster.
+- name: Check that the kubeadm host identity is specified
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_expected_os is defined
+      - certweaver_kubeadm_expected_address is defined
+      - certweaver_kubeadm_expected_address is string
+      - certweaver_kubeadm_expected_address | length > 0
+    fail_msg: kubeadm preflight requires the approved operating system and node address.
+
+- name: Check the approved operating system and init system
+  ansible.builtin.assert:
+    that:
+      - >-
+        (certweaver_kubeadm_expected_os == 'rocky-10' and
+         ansible_facts.distribution == 'Rocky' and
+         ansible_facts.distribution_major_version == '10') or
+        (certweaver_kubeadm_expected_os == 'ubuntu-26.04' and
+         ansible_facts.distribution == 'Ubuntu' and
+         ansible_facts.distribution_version == '26.04')
+      - ansible_facts.service_mgr == 'systemd'
+      - ansible_facts.architecture in ['x86_64', 'aarch64']
+    fail_msg: The node does not match the approved kubeadm OS, architecture, and systemd profile.
+
+- name: Check that the approved node address is present locally
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_expected_address in ansible_facts.all_ipv4_addresses
+    fail_msg: The approved kubeadm address is not assigned to this host.
+
+- name: Inspect active swap without changing host state
+  ansible.builtin.command:
+    argv: [cat, /proc/swaps]
+  register: certweaver_kubeadm_swaps
+  changed_when: false
+  check_mode: false
+
+- name: Require swap to be inactive
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_swaps.stdout_lines | length == 1
+    fail_msg: >-
+      Active swap was detected. Prepare a supported swap configuration before
+      kubeadm provisioning; this preflight does not change swap or fstab.
+
+- name: Inspect possible existing etcd state
+  ansible.builtin.stat:
+    path: /var/lib/etcd
+    follow: false
+  register: certweaver_kubeadm_existing_state
+
+- name: Refuse to bootstrap over existing or ambiguous state
+  ansible.builtin.assert:
+    that:
+      - not certweaver_kubeadm_existing_state.stat.exists
+    fail_msg: >-
+      Existing Kubernetes, etcd, or CNI state was detected. No reset or cleanup
+      was performed. Inspect the node and use a separately reviewed recovery process.
+
+- name: Inspect configuration directories that packages can create before bootstrap
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: false
+  loop: [/etc/kubernetes, /etc/kubernetes/manifests, /etc/cni/net.d, /var/lib/kubelet]
+  register: certweaver_kubeadm_configuration_dirs
+
+- name: Require safe ownership and permissions on precreated configuration directories
+  ansible.builtin.assert:
+    that:
+      - item.stat.isdir | default(false)
+      - not (item.stat.islnk | default(true))
+      - item.stat.uid == 0
+      - item.stat.gid == 0
+      - >-
+        item.stat.mode in ['0700', '0750', '0755'] or
+        (certweaver_kubeadm_preparation_inspection | default(false) is sameas true and item.stat.mode == '0775')
+    fail_msg: A kubeadm configuration path has unsafe ownership, permissions or file type.
+  loop: "{{ certweaver_kubeadm_configuration_dirs.results | selectattr('stat.exists') | list }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: List entries in protected precreated configuration directories
+  ansible.builtin.find:
+    paths: "{{ item.item }}"
+    file_type: any
+    hidden: true
+    recurse: false
+    follow: false
+    limit: 2
+  loop: "{{ certweaver_kubeadm_configuration_dirs.results | selectattr('stat.exists') | list }}"
+  loop_control:
+    label: "{{ item.item }}"
+  register: certweaver_kubeadm_configuration_entries
+
+- name: Check the number of entries per package-created directory
+  ansible.builtin.assert:
+    that:
+      - item.skipped_paths | length == 0
+      - item.matched <= 1
+    fail_msg: Existing Kubernetes or CNI configuration was detected, or the path could not be read.
+  loop: "{{ certweaver_kubeadm_configuration_entries.results }}"
+  loop_control:
+    label: "{{ item.item.item }}"
+
+- name: Permit only the known package-created static pod directory and empty placeholders
+  ansible.builtin.assert:
+    that:
+      - >-
+        (item.path == '/etc/kubernetes/manifests' and item.isdir and not item.islnk) or
+        (item.path in ['/etc/kubernetes/manifests/.kubelet-keep', '/var/lib/kubelet/.kubelet-keep',
+                      '/etc/cni/net.d/.kubernetes-cni-keep'] and item.isreg and not item.islnk and
+         item.uid == 0 and item.gid == 0 and item.nlink == 1 and item.size == 0 and item.mode == '0644')
+    fail_msg: Existing Kubernetes or CNI configuration was detected.
+  loop: "{{ certweaver_kubeadm_configuration_entries.results | map(attribute='files') | flatten }}"
+  loop_control:
+    label: "{{ item.path }}"

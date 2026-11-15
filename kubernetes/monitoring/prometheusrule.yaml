@@ -8,12 +8,19 @@ spec:
     - name: certweaver.certificates
       rules:
         - alert: CertWeaverCertificateExpiringSoon
-          expr: certmanager_certificate_expiration_timestamp_seconds - time() < 30 * 24 * 3600
-          for: 15m
+          expr: |
+            (certmanager_certificate_expiration_timestamp_seconds - time() < 30 * 24 * 3600)
+            and (certmanager_certificate_expiration_timestamp_seconds - time()
+              < (certmanager_certificate_expiration_timestamp_seconds
+                - certmanager_certificate_not_before_timestamp_seconds) / 3)
+            and (certmanager_certificate_not_before_timestamp_seconds > 0)
+            and (certmanager_certificate_expiration_timestamp_seconds
+              > certmanager_certificate_not_before_timestamp_seconds)
+          for: 1m
           labels:
             severity: warning
           annotations:
-            summary: "Certificate expires within 30 days"
+            summary: "Certificate is near expiry for its validity period"
         - alert: CertWeaverCertificateNotReady
           expr: max by (name, namespace) (certmanager_certificate_ready_status{condition="False"}) == 1
           for: 15m
@@ -21,10 +28,12 @@ spec:
             severity: critical
           annotations:
             summary: "Certificate is not Ready"
-        - alert: CertWeaverCertificateRequestDenied
-          expr: max by (name, namespace) (certmanager_certificate_request_ready_status{condition="False",reason="Denied"}) == 1
-          for: 5m
+        - alert: CertWeaverCertificateRenewalOverdue
+          expr: |
+            (certmanager_certificate_renewal_timestamp_seconds > 0)
+            and (certmanager_certificate_renewal_timestamp_seconds < time())
+          for: 15m
           labels:
             severity: critical
           annotations:
-            summary: "CertificateRequest was denied"
+            summary: "Certificate renewal remains overdue"

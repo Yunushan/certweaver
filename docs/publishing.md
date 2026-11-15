@@ -39,6 +39,102 @@ The local code-owner mapping follows the existing
 Verify the responsible reviewers and effective hosting protections before
 merging; repository ownership does not establish independent deployment assurance.
 
+### Verify the hosted main branch for SUP-08
+
+Before collecting evidence, have the release owner approve the repository,
+branch, exact commit, required context names and GitHub App IDs, and the exact
+pull request review settings. Record them in `POLICY.json` with schema
+`certweaver.github-branch-policy.v1`. The `checks` field is an array of objects
+with `context` and `app_id`, and `reviews` holds the four review settings from
+the classic branch protection API. The solo-maintainer settings still need
+independent evidence review under the enterprise rubric.
+
+From a trusted controller, use authenticated read-only access to collect
+the four original GitHub responses in sequence. Use a fresh private directory
+and the exact commit already recorded in the policy. The full branch
+protection response requires repository Administration read access for a
+fine-grained token. Keep the token in the authenticated CLI session.
+
+```bash
+umask 077
+mkdir "$EVIDENCE_DIR"
+gh api repos/Yunushan/certweaver/branches/main > "$EVIDENCE_DIR/branch-before.json"
+gh api repos/Yunushan/certweaver/branches/main/protection > "$EVIDENCE_DIR/protection.json"
+gh api "repos/Yunushan/certweaver/commits/$EXPECTED_COMMIT" > "$EVIDENCE_DIR/commit.json"
+gh api repos/Yunushan/certweaver/branches/main > "$EVIDENCE_DIR/branch-after.json"
+python scripts/check-github-branch-evidence.py "$EVIDENCE_DIR" --policy POLICY.json
+```
+
+Stop if any provider request fails. Preserve the fresh observation time,
+collector identity, policy and original response files in the approved
+evidence store. Have the independent reviewer compare the snapshots with
+GitHub and review the exact hashes. The replay covers classic branch
+protection, the named check providers and the signature of the observed head.
+Verify any applicable rulesets, check run conclusions, release environments
+and identity permissions using their own original records. SUP-08 also
+requires an authorized rehearsal, untrusted-context denial and credential
+revocation evidence.
+
+To replay public check runs for the exact commit against the same provider
+pairs, capture GitHub's latest Check Runs response and its headers. Use an
+unused evidence filename and retain the request URL and collection time.
+
+```bash
+gh api --include "repos/Yunushan/certweaver/commits/$EXPECTED_COMMIT/check-runs?filter=latest&per_page=100"
+python scripts/check-github-branch-evidence.py "$EVIDENCE_DIR/check-runs.json" --policy POLICY.json --check-runs
+```
+
+Save the response body alone as `check-runs.json` and retain the headers
+alongside it. The replay accepts a single complete response below 100 runs.
+If a pagination link is present or the results exceed that limit, review
+the check suites and pagination separately. The replay reports exact
+context and app pairs, returns 2 when any pair lacks a successful observed
+result, and leaves commit statuses, effective branch rules, PR mergeability
+and control acceptance for their own evidence.
+
+### Verify hosted release environments for SUP-08
+
+Review a policy for the same repository and exact version tag as the release
+candidate. Record the approved GitHub user or team IDs and wait duration in
+minutes for both environments. The staging provenance workflow requires
+`staging-provenance` to admit the `main` branch. The release workflow uses
+`release` and requires the reviewed exact tag. Both environments require
+explicit custom ref policies and prevention of self-review.
+
+Use read-only GitHub access to retain the environment response, its ref-rule
+list, the ref-rule list again, and the environment response again, in that
+order. Keep them in separate `staging-provenance` and `release` directories,
+using `environment-before.json`, `refs-before.json`, `refs-after.json`, and
+`environment-after.json`. Set `per_page=100` for the ref-rule list and verify
+its pagination headers against the retained authenticated response.
+
+```sh
+python scripts/check-github-environment-evidence.py ./environment-snapshots \
+  --policy ./reviewed-environment-policy.json
+```
+
+Have the independent reviewer confirm the authenticated request URLs,
+response times, environment identity, and hashes from the replay. Where the
+REST response omits the rule's ref type or the administrator bypass setting,
+retain the relevant settings from the authenticated GitHub environment page.
+Verify the effective reviewer eligibility and access, absence of unintended
+custom protection rules, workflow permissions and identity, applicable tag
+protections, and the authorized rehearsal, denial, and revocation records.
+An observable-fields match supplies part of the SUP-08 evidence. The review
+must establish effective authorization for the exact release.
+[GitHub environment settings](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
+and [deployment ref policy API](https://docs.github.com/en/rest/deployments/branch-policies).
+
+Before publication, the release job verifies every candidate file and the
+qualification receipt against the bundle written by its own attestation step.
+Verification binds the repository, workflow path, signer and source commit,
+tag ref, and GitHub-hosted runners. Retain the hosted run's verification
+results with the release identity review.
+[GitHub CLI attestation verification](https://cli.github.com/manual/gh_attestation_verify).
+
+[GitHub branch protection API](https://docs.github.com/en/rest/branches/branch-protection)
+and [commit API](https://docs.github.com/en/rest/commits/commits#get-a-commit).
+
 Prepare changes on a review branch and use the existing pull-request process.
 Reconcile an existing readiness PR before updating or superseding it; preserve
 its history and explain intentionally replaced code and verification paths.
@@ -102,5 +198,8 @@ environment for Ansible deployment.
 Release tags must match both the package metadata and module version, for
 example `v0.1.0`. The GitHub release job rejects a mismatched tag before publishing
 artifacts. Release artifacts include the wheel, source distribution, repository
-archives, SBOM, checksums, and provenance attestation. HIGH or CRITICAL Trivy
+archives, SBOM, checksums, and the verified `release-provenance.jsonl` bundle.
+The [consumer verification instructions](release-gates.md#artifact-identity-and-provenance)
+show how to verify a downloaded asset against the reviewed tag and commit.
+HIGH or CRITICAL Trivy
 findings fail the security workflow and must be resolved before release.

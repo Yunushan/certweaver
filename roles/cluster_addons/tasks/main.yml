@@ -285,6 +285,20 @@
       when: certweaver_snapshot_stage.path is defined
       changed_when: false
 
+- name: Validate cert-manager image digests
+  ansible.builtin.assert:
+    that:
+      - certweaver_cert_manager_image_digests is mapping
+      - certweaver_cert_manager_image_digests.keys() | sort ==
+        ['acmesolver', 'cainjector', 'controller', 'startupapicheck', 'webhook']
+      - certweaver_cert_manager_image_digests.values() | reject('string') | list | length == 0
+      - certweaver_cert_manager_image_digests.values() |
+        reject('match', '^sha256:[a-f0-9]{64}\Z') | list | length == 0
+    fail_msg: Cert-manager image pins require a lowercase SHA-256 digest for each of the five images.
+  when:
+    - certweaver_addons.certManager.enabled | default(false) | bool
+    - certweaver_cert_manager_image_digests is defined
+
 - name: Acquire verified cert-manager chart
   ansible.builtin.include_role:
     name: verified_chart
@@ -310,15 +324,47 @@
       - --create-namespace
       - --values
       - /etc/certweaver/kubernetes/cert-manager/values.yaml
+      - --set-string
+      - >-
+        {%- for component, digest in (certweaver_cert_manager_image_digests | default({})) | dictsort -%}
+        {{ certweaver_cert_manager_image_paths[component] }}={{ digest }}{{ ',' if not loop.last }}
+        {%- endfor -%}
       - --set
       - "disableAutoApproval={{ certweaver_addons.certManager.disableAutoApproval | default(true) | bool | lower }}"
       - --set
       - "networkPolicy.enabled={{ certweaver_addons.certManager.networkPolicy | default(true) | bool | lower }}"
       - --set
       - "prometheus.enabled={{ certweaver_addons.certManager.prometheus | default(true) | bool | lower }}"
+      - --set
+      - "replicaCount={{ 2 if certweaver_addons.certManager.highAvailability | default(true) | bool else 1 }}"
+      - --set
+      - "webhook.replicaCount={{ 3 if certweaver_addons.certManager.highAvailability | default(true) | bool else 1 }}"
+      - --set
+      - "cainjector.replicaCount={{ 2 if certweaver_addons.certManager.highAvailability | default(true) | bool else 1 }}"
+      - --set
+      - "podDisruptionBudget.enabled={{ certweaver_addons.certManager.highAvailability | default(true) | bool | lower }}"
+      - --set
+      - "webhook.podDisruptionBudget.enabled={{ certweaver_addons.certManager.highAvailability | default(true) | bool | lower }}"
+      - --set
+      - >-
+        {{ ([ 'cainjector.podDisruptionBudget.enabled=' ~
+              (certweaver_addons.certManager.highAvailability | default(true) | bool | lower) ] +
+           (certweaver_cert_manager_startup_evidence_overrides
+            if certweaver_mode | default('') == 'rke2-ha'
+            and certweaver_environment | default('production') == 'staging' else [])) | join(',') }}
       - --wait
       - --timeout
       - 10m
+  vars:
+    certweaver_cert_manager_startup_evidence_overrides:
+      - 'startupapicheck.jobAnnotations.helm\.sh/hook-delete-policy=before-hook-creation'
+      - 'startupapicheck.ttlSecondsAfterFinished=3600'
+    certweaver_cert_manager_image_paths:
+      controller: image.digest
+      webhook: webhook.image.digest
+      cainjector: cainjector.image.digest
+      startupapicheck: startupapicheck.image.digest
+      acmesolver: acmesolver.image.digest
   environment:
     KUBECONFIG: "{{ certweaver_kubeconfig_path }}"
   register: certweaver_cert_manager_helm
@@ -344,6 +390,15 @@
   changed_when: false
   when: certweaver_addons.certManager.enabled | default(false) | bool
 
+- name: Require an approved approver-policy release and image digest
+  ansible.builtin.assert:
+    that:
+      - certweaver_approver_policy_version | default('') is match('^v?(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\Z')
+      - certweaver_approver_policy_version | regex_replace('^v', '') is version('0.29.0', '>=', version_type='semver')
+      - certweaver_approver_policy_image_digest | default('') is match('^sha256:[a-f0-9]{64}\Z')
+    fail_msg: Approver-policy requires a patched stable chart and a reviewed controller image digest.
+  when: certweaver_addons.approverPolicy.enabled | default(false) | bool
+
 - name: Acquire verified cert-manager-approver-policy chart
   ansible.builtin.include_role:
     name: verified_chart
@@ -368,6 +423,12 @@
       - cert-manager
       - --values
       - /etc/certweaver/kubernetes/approver-policy/values.yaml
+      - --set-string
+      - "image.digest={{ certweaver_approver_policy_image_digest }}"
+      - --set
+      - "replicaCount={{ 2 if certweaver_addons.approverPolicy.highAvailability | default(true) | bool else 1 }}"
+      - --set
+      - "podDisruptionBudget.enabled={{ certweaver_addons.approverPolicy.highAvailability | default(true) | bool | lower }}"
       - --wait
       - --timeout
       - 10m
@@ -458,6 +519,10 @@
       - "app.trust.namespace={{ certweaver_addons.trustManager.dedicatedNamespace | default('cert-manager-trust') }}"
       - --set
       - "secretTargets.enabled={{ certweaver_addons.trustManager.secretTargets | default(false) | bool | lower }}"
+      - --set
+      - "replicaCount={{ 2 if certweaver_addons.trustManager.highAvailability | default(true) | bool else 1 }}"
+      - --set
+      - "podDisruptionBudget.enabled={{ certweaver_addons.trustManager.highAvailability | default(true) | bool | lower }}"
       - --wait
       - --timeout
       - 10m
@@ -539,6 +604,10 @@
       - "ports.web.nodePort={{ certweaver_ingress_http_nodeport }}"
       - --set
       - "ports.websecure.nodePort={{ certweaver_ingress_https_nodeport }}"
+      - --set
+      - "deployment.replicas={{ 3 if certweaver_addons.traefik.highAvailability | default(true) | bool else 1 }}"
+      - --set
+      - "podDisruptionBudget.enabled={{ certweaver_addons.traefik.highAvailability | default(true) | bool | lower }}"
       - --wait
       - --timeout
       - 10m

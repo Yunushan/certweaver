@@ -1,0 +1,60 @@
+---
+# Internal prototype: an approved digest is not provenance or compatibility proof.
+- name: Require approved CNI artifact inputs
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_cni_authorized | default(false) is sameas true
+      - certweaver_kubeadm_cni_type in ['cilium', 'calico', 'custom']
+      - >-
+        certweaver_kubeadm_cni_stages is defined or
+        (certweaver_kubeadm_cni_manifest_path is defined and
+         certweaver_kubeadm_cni_manifest_sha256 is defined and
+         certweaver_kubeadm_cni_approved_images is defined)
+      - certweaver_kubectl_path is defined
+      - certweaver_kubectl_sha256 is defined
+      - certweaver_kubeadm_expected_server is defined
+      - certweaver_kubeadm_ca_certificate_sha256 is defined
+    fail_msg: CNI application requires an approved manifest, image set and cluster identity.
+
+- name: Review all approved CNI stages before application
+  ansible.builtin.include_tasks: review.yml
+
+- name: Apply the approved CNI manifest
+  when: not ansible_check_mode
+  block:
+    - name: Create a private CNI helper directory
+      ansible.builtin.tempfile:
+        state: directory
+        path: /run
+        prefix: certweaver-cni-
+      register: certweaver_kubeadm_cni_tmp
+
+    - name: Stage the CNI apply helper
+      ansible.builtin.copy:
+        src: apply-cni.py
+        dest: "{{ certweaver_kubeadm_cni_tmp.path }}/apply-cni.py"
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Stage the API identity verifier
+      ansible.builtin.copy:
+        src: "{{ role_path }}/../kubeadm_api_health/files/verify-api.py"
+        dest: "{{ certweaver_kubeadm_cni_tmp.path }}/verify-api.py"
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Apply reviewed stages in order and wait for their CRDs
+      ansible.builtin.include_tasks: _apply-stage.yml
+      loop: "{{ certweaver_kubeadm_cni_reviewed_stages }}"
+      loop_control:
+        loop_var: certweaver_cni_stage
+      no_log: true
+
+  always:
+    - name: Remove temporary CNI helpers
+      ansible.builtin.file:
+        path: "{{ certweaver_kubeadm_cni_tmp.path }}"
+        state: absent
+      when: certweaver_kubeadm_cni_tmp.path is defined

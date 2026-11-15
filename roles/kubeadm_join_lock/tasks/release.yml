@@ -1,0 +1,28 @@
+---
+- name: Release only the transition lock owned by this controller
+  ansible.builtin.command:
+    argv: [/usr/bin/python3, "{{ certweaver_kubeadm_lock_helper.path }}", release]
+    stdin: "{{ certweaver_kubeadm_lock_token }}"
+    stdin_add_newline: false
+  register: certweaver_kubeadm_lock_release
+  changed_when: certweaver_kubeadm_lock_release.rc == 0
+  failed_when: false
+  no_log: true
+  when:
+    - certweaver_kubeadm_lock_acquire is defined
+    - certweaver_kubeadm_lock_acquire.rc | default(1) == 0
+
+- name: Remove the private transition-lock helper
+  ansible.builtin.file:
+    path: "{{ certweaver_kubeadm_lock_helper.path }}"
+    state: absent
+  when: certweaver_kubeadm_lock_helper.path is defined
+
+- name: Report a retained lock that requires operator inspection
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_lock_release.rc == 0
+    fail_msg: The transition lock could not be released; inspect it before any further joins.
+  when:
+    - certweaver_kubeadm_lock_acquire is defined
+    - certweaver_kubeadm_lock_acquire.rc | default(1) == 0

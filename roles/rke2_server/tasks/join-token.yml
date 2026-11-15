@@ -1,0 +1,50 @@
+---
+- name: Require one reviewed RKE2 bootstrap host
+  ansible.builtin.assert:
+    that:
+      - groups.get('cluster_bootstrap', []) | length == 1
+      - groups['cluster_bootstrap'][0] != inventory_hostname
+    fail_msg: RKE2 peer registration requires one reviewed bootstrap server.
+
+- name: Inspect the bootstrap server's RKE2 secure token
+  ansible.builtin.stat:
+    path: /var/lib/rancher/rke2/server/token
+    follow: false
+    get_checksum: false
+    get_mime: false
+    get_attributes: false
+  register: certweaver_rke2_secure_stat
+  delegate_to: "{{ groups['cluster_bootstrap'][0] }}"
+  no_log: true
+
+- name: Require a bounded root-only bootstrap token file
+  ansible.builtin.assert:
+    that:
+      - certweaver_rke2_secure_stat.stat.isreg | default(false)
+      - certweaver_rke2_secure_stat.stat.uid == 0
+      - certweaver_rke2_secure_stat.stat.mode == '0600'
+      - certweaver_rke2_secure_stat.stat.nlink == 1
+      - 0 < certweaver_rke2_secure_stat.stat.size <= 4096
+    fail_msg: The bootstrap server must have a protected RKE2 secure token.
+  no_log: true
+
+- name: Receive the secure token over the reviewed bootstrap SSH connection
+  ansible.builtin.slurp:
+    src: /var/lib/rancher/rke2/server/token
+  register: certweaver_rke2_secure_token
+  delegate_to: "{{ groups['cluster_bootstrap'][0] }}"
+  no_log: true
+
+- name: Match the bootstrap token to the configured credential and any configured CA pin
+  ansible.builtin.assert:
+    that:
+      - certweaver_rke2_join_token is match(certweaver_rke2_secure_token_pattern)
+      - certweaver_rke2_join_token | length <= 4096
+      - >-
+        certweaver_rke2_join_token == certweaver_rke2_configured_token or
+        (not certweaver_rke2_configured_token.startswith('K10') and
+         certweaver_rke2_join_token.split('::server:', 1)[1] == certweaver_rke2_configured_token)
+    fail_msg: The bootstrap server's secure token does not match the reviewed RKE2 token.
+  vars:
+    certweaver_rke2_join_token: "{{ certweaver_rke2_secure_token.content | b64decode | trim }}"
+  no_log: true

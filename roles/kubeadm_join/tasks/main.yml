@@ -1,0 +1,95 @@
+---
+# Internal building block; its prototype orchestration is not deployment-qualified.
+- name: Require explicitly approved join inputs
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_join_authorized | default(false) is sameas true
+      - certweaver_kubeadm_binary is defined
+      - certweaver_kubeadm_binary_sha256 is defined
+      - certweaver_kubeadm_expected_version is defined
+      - certweaver_kubeadm_expected_endpoint is defined
+      - certweaver_kubeadm_expected_ca_pin is defined
+      - certweaver_kubeadm_cri_socket is defined
+      - certweaver_kubeadm_expected_role is defined
+      - >-
+        not (certweaver_kubeadm_allow_control_plane_workloads | default(false)) or
+        (certweaver_kubeadm_expected_role == 'control-plane' and
+         groups['kubeadm_nodes'] | default([]) | sort == groups['kubeadm_control_planes'] | default([]) | sort)
+      - certweaver_kubeadm_join_configuration is mapping
+    fail_msg: Approved kubeadm join inputs are incomplete.
+  no_log: true
+
+- name: Recheck the joining host before mutation
+  ansible.builtin.include_role:
+    name: kubeadm_preflight
+
+- name: Check minimum runtime prerequisites before joining
+  ansible.builtin.include_role:
+    name: kubeadm_runtime_preflight
+
+- name: Check CRI runtime readiness before joining
+  ansible.builtin.include_role:
+    name: kubeadm_cri_health
+
+- name: Recheck Kubernetes binaries before joining
+  ansible.builtin.include_role:
+    name: kubeadm_binary_preflight
+
+- name: Join with a private CA-pinned configuration
+  when: not ansible_check_mode
+  block:
+    - name: Create a temporary join helper
+      ansible.builtin.tempfile:
+        state: file
+        path: /run
+        prefix: certweaver-kubeadm-helper-
+      register: certweaver_kubeadm_join_helper
+
+    - name: Stage the join helper with restricted permissions
+      ansible.builtin.copy:
+        src: "{{ role_path }}/../kubeadm_bootstrap/files/bootstrap.py"
+        dest: "{{ certweaver_kubeadm_join_helper.path }}"
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Validate and execute the approved CA-pinned join
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - "{{ certweaver_kubeadm_join_helper.path }}"
+          - --kubeadm
+          - "{{ certweaver_kubeadm_binary }}"
+          - --sha256
+          - "{{ certweaver_kubeadm_binary_sha256 }}"
+          - --version
+          - "{{ certweaver_kubeadm_expected_version }}"
+          - --operation
+          - join
+          - --upload-certs
+          - 'no'
+        stdin: >-
+          {{ {'configuration': certweaver_kubeadm_join_configuration,
+              'expectedNode': inventory_hostname,
+              'expectedAddress': certweaver_kubeadm_expected_address,
+              'expectedCRISocket': certweaver_kubeadm_cri_socket,
+              'expectedEndpoint': certweaver_kubeadm_expected_endpoint,
+              'expectedCAPin': certweaver_kubeadm_expected_ca_pin,
+              'expectedRole': certweaver_kubeadm_expected_role,
+              'preloadedImages': certweaver_kubeadm_images is defined,
+              'allowControlPlaneWorkloads': certweaver_kubeadm_allow_control_plane_workloads | default(false)} | to_json }}
+        stdin_add_newline: false
+      changed_when: true
+      no_log: true
+
+    - name: Persist kubelet startup after a successful join
+      ansible.builtin.systemd_service:
+        name: kubelet.service
+        enabled: true
+
+  always:
+    - name: Remove the temporary join helper
+      ansible.builtin.file:
+        path: "{{ certweaver_kubeadm_join_helper.path }}"
+        state: absent
+      when: certweaver_kubeadm_join_helper.path is defined

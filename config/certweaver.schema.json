@@ -224,6 +224,25 @@
                   "minimum": 1,
                   "maximum": 255
                 },
+                "apiReadiness": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["serverName", "serverCaSHA256", "clientCaSHA256", "clientPEMSHA256"],
+                  "properties": {
+                    "serverName": {
+                      "type": "string",
+                      "maxLength": 253,
+                      "pattern": "^[a-z0-9][a-z0-9.-]*[a-z0-9]$"
+                    },
+                    "serverCaSHA256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                    "clientCaSHA256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                    "clientPEMSHA256": {
+                      "type": "object",
+                      "minProperties": 1,
+                      "additionalProperties": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+                    }
+                  }
+                },
                 "ingressNodePorts": {
                   "type": "object",
                   "additionalProperties": false,
@@ -275,6 +294,17 @@
               "additionalProperties": {
                 "type": "string",
                 "pattern": "^sha256:[a-fA-F0-9]{64}$"
+              }
+            },
+            "certManagerImageDigests": {
+              "type": "object",
+              "required": ["controller", "webhook", "cainjector", "startupapicheck", "acmesolver"],
+              "propertyNames": {
+                "enum": ["controller", "webhook", "cainjector", "startupapicheck", "acmesolver"]
+              },
+              "additionalProperties": {
+                "type": "string",
+                "pattern": "^sha256:[a-f0-9]{64}(?![\\s\\S])"
               }
             }
           }

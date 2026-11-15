@@ -1,0 +1,107 @@
+---
+# Internal building block; its prototype orchestration is not deployment-qualified.
+- name: Require a pinned etcd client and approved cluster identity
+  ansible.builtin.assert:
+    that:
+      - certweaver_etcdctl_path is defined
+      - certweaver_etcdctl_path is match('^/[^\n]+$')
+      - certweaver_etcdctl_sha256 is defined
+      - certweaver_etcdctl_sha256 is match('^[0-9a-f]{64}$')
+      - certweaver_etcd_expected_cluster_id is integer
+      - certweaver_etcd_expected_cluster_id > 0
+      - certweaver_etcd_expected_members is mapping
+      - certweaver_etcd_expected_members | length > 0
+    fail_msg: Etcd health requires a pinned client, cluster ID, and approved membership.
+
+- name: Inspect the approved etcd client
+  ansible.builtin.stat:
+    path: "{{ certweaver_etcdctl_path }}"
+    follow: false
+    checksum_algorithm: sha256
+  register: certweaver_etcdctl_binary
+
+- name: Check etcd client integrity and permissions
+  ansible.builtin.assert:
+    that:
+      - certweaver_etcdctl_binary.stat.exists
+      - certweaver_etcdctl_binary.stat.isreg | default(false)
+      - not (certweaver_etcdctl_binary.stat.islnk | default(true))
+      - certweaver_etcdctl_binary.stat.uid == 0
+      - certweaver_etcdctl_binary.stat.mode in ['0700', '0750', '0755']
+      - certweaver_etcdctl_binary.stat.nlink == 1
+      - certweaver_etcdctl_binary.stat.checksum == certweaver_etcdctl_sha256
+    fail_msg: The etcd client is missing or does not match its approved identity.
+
+- name: Inspect authenticated etcd membership and endpoint health
+  when: not ansible_check_mode
+  block:
+    - name: Create a temporary membership verifier
+      ansible.builtin.tempfile:
+        state: file
+        path: /run
+        prefix: certweaver-etcd-verifier-
+      register: certweaver_etcd_verifier
+
+    - name: Stage the membership verifier
+      ansible.builtin.copy:
+        src: verify-etcd.py
+        dest: "{{ certweaver_etcd_verifier.path }}"
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Read linearizable membership from the authenticated local endpoint
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - "{{ certweaver_etcd_verifier.path }}"
+          - run
+          - "{{ certweaver_etcdctl_path }}"
+          - "{{ certweaver_etcdctl_sha256 }}"
+          - member
+          - https://127.0.0.1:2379
+      register: certweaver_etcd_membership
+      changed_when: false
+      no_log: true
+
+    - name: Verify cluster identity and member endpoints before contacting peers
+      ansible.builtin.command:
+        argv: [/usr/bin/python3, "{{ certweaver_etcd_verifier.path }}"]
+        stdin: >-
+          {{ {'phase': 'membership', 'expectedClusterID': certweaver_etcd_expected_cluster_id,
+              'expectedMembers': certweaver_etcd_expected_members,
+              'membership': certweaver_etcd_membership.stdout | from_json} | to_json }}
+        stdin_add_newline: false
+      changed_when: false
+      no_log: true
+
+    - name: Inspect the approved endpoints
+      ansible.builtin.command:
+        argv: >-
+          {{ ['/usr/bin/python3', certweaver_etcd_verifier.path, 'run',
+              certweaver_etcdctl_path, certweaver_etcdctl_sha256, item,
+              certweaver_etcd_expected_members.values() | list | join(',')] }}
+      loop: [status, health]
+      register: certweaver_etcd_endpoint_results
+      changed_when: false
+      no_log: true
+
+    - name: Require all approved endpoints and one consistent leader
+      ansible.builtin.command:
+        argv: [/usr/bin/python3, "{{ certweaver_etcd_verifier.path }}"]
+        stdin: >-
+          {{ {'phase': 'complete', 'expectedClusterID': certweaver_etcd_expected_cluster_id,
+              'expectedMembers': certweaver_etcd_expected_members,
+              'membership': certweaver_etcd_membership.stdout | from_json,
+              'statuses': certweaver_etcd_endpoint_results.results[0].stdout | from_json,
+              'health': certweaver_etcd_endpoint_results.results[1].stdout | from_json} | to_json }}
+        stdin_add_newline: false
+      changed_when: false
+      no_log: true
+
+  always:
+    - name: Remove the temporary etcd verifier
+      ansible.builtin.file:
+        path: "{{ certweaver_etcd_verifier.path }}"
+        state: absent
+      when: certweaver_etcd_verifier.path is defined

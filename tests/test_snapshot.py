@@ -34,6 +34,19 @@ def test_validated_receipt_binds_exact_bytes_without_returning_credentials(tmp_p
     assert not captured.err and "private-canary" not in captured.out
 
 
+@pytest.mark.parametrize(
+    "endpoint", ["object-store.invalid", "object-store.invalid:9443", "[::1]:9443"]
+)
+def test_snapshot_endpoint_supports_host_and_optional_port(endpoint):
+    assert snapshot.transport_issues(f"etcd-s3-endpoint={endpoint}") == []
+
+
+@pytest.mark.parametrize("scheme", ["http", "https", "HTTPS"])
+def test_snapshot_endpoint_rejects_scheme_without_echoing_endpoint(scheme):
+    issues = snapshot.transport_issues(f"etcd-s3-endpoint={scheme}://object-store.invalid")
+    assert issues == ["Production RKE2 S3 endpoint must omit the URL scheme (line 1)"]
+
+
 @pytest.mark.parametrize("size", [65535, 65536, 65537])
 def test_env_line_boundary_prevents_silent_client_truncation(tmp_path, size):
     source = tmp_path / "boundary.env"

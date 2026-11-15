@@ -14,16 +14,15 @@ from pathlib import Path
 from certweaver.registry import project_root
 
 
-def test_installed_asset_bytecode_must_match_exact_allowlisted_source(tmp_path):
+def test_installed_assets_reject_all_unlisted_bytecode(tmp_path):
     verify = runpy.run_path(str(project_root() / "scripts/check-wheel.py"))["verified_asset_files"]
     source = tmp_path / "filter.py"
     source.write_text("value = 1\n", encoding="utf-8")
-    cache = Path(py_compile.compile(str(source), doraise=True))
     assert set(verify(tmp_path, {"filter.py"})) == {"filter.py"}
-    source.write_text("value = 2\n", encoding="utf-8")
     import pytest
 
-    with pytest.raises(RuntimeError, match="bytecode"):
+    cache = Path(py_compile.compile(str(source), doraise=True))
+    with pytest.raises(RuntimeError, match="Unexpected"):
         verify(tmp_path, {"filter.py"})
     cache.unlink()
     (tmp_path / "unexpected.pyc").write_bytes(b"unlisted executable data")
@@ -111,6 +110,7 @@ def test_operator_secrets_are_excluded_from_both_distribution_formats(tmp_path: 
             "install",
             "--no-index",
             "--no-deps",
+            "--no-compile",
             "--disable-pip-version-check",
             "--target",
             str(installed),

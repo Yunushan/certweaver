@@ -1,0 +1,155 @@
+---
+- name: Validate every managed API proxy before activating HTTPS readiness checks
+  hosts: kubeadm_control_planes
+  become: true
+  gather_facts: false
+  strategy: ansible.builtin.linear
+  any_errors_fatal: true
+  vars:
+    kubeadm_lb_config_dir: /etc/certweaver/kubeadm-lb
+  tasks:
+    - name: Require the complete managed fleet and approved activation inputs
+      ansible.builtin.assert:
+        that:
+          - certweaver_kubeadm_lb_authorized | default(false) is sameas true
+          - certweaver_kubeadm_endpoint_type == 'managed'
+          - groups['kubeadm_bootstrap'] | length == 1
+          - ansible_play_hosts_all | length >= 3
+          - ansible_play_hosts_all | sort == groups['kubeadm_control_planes'] | sort
+          - certweaver_kubeadm_ca_certificate_sha256 is match('^[0-9a-f]{64}\Z')
+          - certweaver_kubeadm_lb_bootstrap_config_sha256 is match('^[0-9a-f]{64}\Z')
+          - certweaver_kubeadm_lb_ready_config is string
+        fail_msg: HTTPS readiness activation requires the approved cluster CA and full managed inventory.
+
+    - name: Inspect the previously installed proxy configuration and executable
+      ansible.builtin.stat:
+        path: "{{ item.path }}"
+        follow: false
+        checksum_algorithm: sha256
+      loop:
+        - path: "{{ kubeadm_lb_config_dir }}/haproxy.cfg"
+          sha256: "{{ certweaver_kubeadm_lb_bootstrap_config_sha256 }}"
+          modes: ['0644']
+        - path: /usr/sbin/haproxy
+          sha256: "{{ certweaver_kubeadm_lb_haproxy_sha256 }}"
+          modes: ['0700', '0750', '0755']
+      register: kubeadm_lb_activation_files
+
+    - name: Require the exact root-owned bootstrap configuration and reviewed executable
+      ansible.builtin.assert:
+        that:
+          - item.stat.isreg | default(false)
+          - item.stat.uid == 0
+          - item.stat.nlink == 1
+          - item.stat.mode in item.item.modes
+          - item.stat.checksum == item.item.sha256
+      loop: "{{ kubeadm_lb_activation_files.results }}"
+      loop_control:
+        label: "{{ item.item.path }}"
+
+    - name: Read the bootstrap public API CA once for the fleet
+      ansible.builtin.slurp:
+        src: /etc/kubernetes/pki/ca.crt
+      delegate_to: "{{ groups['kubeadm_bootstrap'][0] }}"
+      run_once: true
+      register: kubeadm_lb_activation_ca
+
+    - name: Verify the public CA certificate fingerprint before copying it
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - "{{ lookup('ansible.builtin.file', playbook_dir + '/../roles/kubeadm_api_health/files/verify-endpoint.py') }}"
+          - --ca-only
+        stdin: >-
+          {{ {'caPEM': kubeadm_lb_activation_ca.content,
+              'caSHA256': certweaver_kubeadm_ca_certificate_sha256} | to_json }}
+        stdin_add_newline: false
+      delegate_to: "{{ groups['kubeadm_bootstrap'][0] }}"
+      run_once: true
+      changed_when: false
+      check_mode: false
+
+    - name: Stage and validate the final configuration on all proxies before any restart
+      when: not ansible_check_mode
+      block:
+        - name: Install the verified public CA for HAProxy health checks
+          ansible.builtin.copy:
+            content: "{{ kubeadm_lb_activation_ca.content | b64decode }}"
+            dest: "{{ kubeadm_lb_config_dir }}/api-ca.crt"
+            owner: root
+            group: root
+            mode: '0644'
+
+        - name: Check the final configuration using a temporary file
+          block:
+            - name: Create a private temporary configuration
+              ansible.builtin.tempfile:
+                state: file
+                path: /run
+                prefix: certweaver-haproxy-readiness-
+              register: kubeadm_lb_validation_file
+
+            - name: Validate the final configuration with the pinned HAProxy binary
+              ansible.builtin.copy:
+                content: "{{ certweaver_kubeadm_lb_ready_config }}"
+                dest: "{{ kubeadm_lb_validation_file.path }}"
+                owner: root
+                group: root
+                mode: '0600'
+                validate: /usr/sbin/haproxy -c -f %s
+          always:
+            - name: Remove the temporary configuration
+              ansible.builtin.file:
+                path: "{{ kubeadm_lb_validation_file.path }}"
+                state: absent
+              when: kubeadm_lb_validation_file.path is defined
+
+- name: Activate API readiness checks one managed proxy at a time
+  hosts: kubeadm_control_planes
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  tasks:
+    - name: Switch to HTTPS readiness checks under the shared transition lock
+      when: not ansible_check_mode
+      block:
+        - name: Generate a private lock owner token
+          ansible.builtin.set_fact:
+            certweaver_kubeadm_lock_token: >-
+              {{ lookup('ansible.builtin.password', '/dev/null length=64 chars=ascii_lowercase,digits') }}
+          no_log: true
+
+        - name: Acquire the shared bootstrap-host transition lock
+          ansible.builtin.include_role:
+            name: kubeadm_join_lock
+            tasks_from: acquire.yml
+            apply:
+              delegate_to: "{{ groups['kubeadm_bootstrap'][0] }}"
+
+        - name: Install the final load-balancer configuration
+          ansible.builtin.copy:
+            content: "{{ certweaver_kubeadm_lb_ready_config }}"
+            dest: /etc/certweaver/kubeadm-lb/haproxy.cfg
+            owner: root
+            group: root
+            mode: '0644'
+            validate: /usr/sbin/haproxy -c -f %s
+
+        - name: Restart the dedicated proxy with the approved readiness checks
+          ansible.builtin.systemd_service:
+            name: certweaver-kubeadm-haproxy.service
+            state: restarted
+
+        - name: Confirm this proxy reports the full HTTPS-ready API pool
+          ansible.builtin.include_role:
+            name: kubeadm_lb_install
+            tasks_from: verify-backends.yml
+      always:
+        - name: Release the shared transition lock when owned
+          ansible.builtin.include_role:
+            name: kubeadm_join_lock
+            tasks_from: release.yml
+            apply:
+              delegate_to: "{{ groups['kubeadm_bootstrap'][0] }}"

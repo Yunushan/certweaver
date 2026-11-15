@@ -1,0 +1,96 @@
+---
+# Fresh cluster bootstrap phase.
+- name: Check the entire kubeadm fleet before bootstrap
+  hosts: kubeadm_nodes
+  become: true
+  gather_facts: true
+  strategy: ansible.builtin.linear
+  any_errors_fatal: true
+  tasks:
+    - name: Require authorization and an unrestricted fleet selection
+      ansible.builtin.assert:
+        that:
+          - certweaver_kubeadm_orchestration_authorized | default(false) is sameas true
+          - ansible_play_hosts_all | sort == groups['kubeadm_nodes'] | sort
+          - groups['kubeadm_bootstrap'] | default([]) | length == 1
+          - groups['kubeadm_bootstrap'][0] in groups['kubeadm_nodes']
+        fail_msg: Bootstrap requires authorization and every inventory node in the play.
+
+    - name: Inspect each candidate host before bootstrapping
+      ansible.builtin.include_role:
+        name: kubeadm_preflight
+
+    - name: Recheck host prerequisites and machine identities before bootstrapping
+      ansible.builtin.include_role:
+        name: kubeadm_bootstrap
+        tasks_from: preflight-hosts.yml
+
+    - name: Inspect each candidate runtime before bootstrapping
+      ansible.builtin.include_role:
+        name: kubeadm_runtime_preflight
+
+    - name: Check each candidate CRI and any approved preloaded images before bootstrapping
+      ansible.builtin.include_role:
+        name: kubeadm_cri_health
+
+    - name: Verify each candidate Kubernetes binary before bootstrapping
+      ansible.builtin.include_role:
+        name: kubeadm_binary_preflight
+
+- name: Bootstrap the first approved kubeadm control plane
+  hosts: kubeadm_bootstrap
+  become: true
+  gather_facts: true
+  strategy: ansible.builtin.linear
+  any_errors_fatal: true
+  tasks:
+    - name: Require an explicitly approved bootstrap topology
+      ansible.builtin.assert:
+        that:
+          - certweaver_kubeadm_orchestration_authorized | default(false) is sameas true
+          - groups['kubeadm_bootstrap'] | length == 1
+          - inventory_hostname == groups['kubeadm_bootstrap'][0]
+          - inventory_hostname in groups['kubeadm_control_planes']
+          - certweaver_kubeadm_expected_role == 'control-plane'
+          - certweaver_kubeadm_expected_server == 'https://' + certweaver_kubeadm_expected_endpoint
+        fail_msg: Bootstrap requires an approved and internally consistent topology.
+
+    - name: Explain that check mode does not bootstrap or establish readiness
+      ansible.builtin.debug:
+        msg: Check mode does not bootstrap or establish cluster readiness.
+      when: ansible_check_mode
+
+    - name: Review all selected CNI stages before bootstrap
+      ansible.builtin.include_role:
+        name: kubeadm_cni
+        tasks_from: review.yml
+
+    - name: Bootstrap under the shared transition lock
+      when: not ansible_check_mode
+      block:
+        - name: Generate a private lock owner token
+          ansible.builtin.set_fact:
+            certweaver_kubeadm_lock_token: >-
+              {{ lookup('ansible.builtin.password', '/dev/null length=64 chars=ascii_lowercase,digits') }}
+          no_log: true
+
+        - name: Acquire the shared bootstrap-host transition lock
+          ansible.builtin.include_role:
+            name: kubeadm_join_lock
+            tasks_from: acquire.yml
+
+        - name: Bootstrap the approved fresh node
+          ansible.builtin.include_role:
+            name: kubeadm_bootstrap
+
+        - name: Record that bootstrap alone does not establish cluster readiness
+          ansible.builtin.debug:
+            msg: >-
+              Bootstrap completed. Verify cluster identity, install the approved CNI,
+              and perform health checks before proceeding; readiness is not established.
+
+      always:
+        - name: Release the shared transition lock when owned
+          ansible.builtin.include_role:
+            name: kubeadm_join_lock
+            tasks_from: release.yml

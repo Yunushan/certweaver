@@ -8568,6 +8568,8 @@
           "subjectBindingSha256",
           "operatorRef",
           "authorizationRef",
+          "windowStart",
+          "windowEnd",
           "startedAt",
           "finishedAt",
           "expectedOutcome",
@@ -8592,6 +8594,67 @@
           "authorizationRef": {
             "type": "string",
             "minLength": 1
+          },
+          "stagingExecution": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["approvalRef", "inputPackageSha256", "inventoryFileSha256"],
+            "properties": {
+              "approvalRef": {
+                "type": "string",
+                "minLength": 1
+              },
+              "inputPackageSha256": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              "inventoryFileSha256": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              "effectiveInventorySha256": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              "playbookTargetingSha256": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              "artifactProvenanceSha256": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              "qualificationValidUntil": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})$"
+              },
+              "changeAuthority": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["actorRef", "deputyRef"],
+                "properties": {
+                  "actorRef": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,255}$"
+                  },
+                  "deputyRef": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,255}$"
+                  }
+                }
+              }
+            }
+          },
+          "windowStart": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})$"
+          },
+          "windowEnd": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})$"
           },
           "startedAt": {
             "type": "string",

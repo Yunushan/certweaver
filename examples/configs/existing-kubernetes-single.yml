@@ -1,0 +1,107 @@
+apiVersion: certweaver.io/v1alpha1
+kind: CertWeaverDeployment
+metadata:
+  name: certweaver-existing-k8s-single
+  labels:
+    owner: platform-security
+    location: primary-datacenter
+spec:
+  mode: existing-kubernetes
+  environment: staging
+  platform:
+    os: rocky9
+    nodes:
+      - name: kube-operator-01
+        address: 10.20.30.21
+        sshUser: rocky
+    existingKubeconfig: /root/.kube/config
+    fetchKubeconfig: false
+  versions:
+    rke2: v1.36.5+rke2r1
+    k3s: v1.36.5+k3s1
+    helm: v3.21.2
+    certManager: v1.21.3
+    approverPolicy: v0.29.0
+    approverPolicyImageDigest: sha256:b516dba9e41d8e29957fa8f16479fb109741f7d3f418ef6aa2b47221dfdd5ef3
+    trustManager: v0.23.0
+    csiDriver: v0.15.0
+    traefikChart: 41.0.0
+    helmChecksums:
+      amd64: sha256:0a745198de24545d0055cd8414bc8d2ba10363ef5f5d38369ea1b399671cc083
+      arm64: sha256:bbd559fc0547f1d96ccbc68fe4f1cb98f01808f36538139e669369066b781267
+    # Archive digests observed from official sources; production trust/support approval remains required.
+    chartChecksums:
+      certManager: sha256:9ec67938b2981d8b333af61b3fcf53e26b4f6f5deb7ccda3de4ea116bb373a17
+      approverPolicy: sha256:26ed4380e709a6e0ef87bd9a5e4633806f66bc39896977143be17e2e4aa9d766
+      trustManager: sha256:5faeb8fc29ddd958e86ecece947f974b400b408340e18e9c521b2167cac21c8e
+      csiDriver: sha256:2ef022ee88e703167c4a4c05265469f02ad35a3b492f58716078b2e838eaf550
+      traefik: sha256:2298d71aae3992a26d3317c8582e886e22f25f78386ec3332e76eda970c46796
+
+  secrets: {}
+  addons:
+    certManager:
+      enabled: true
+      disableAutoApproval: true
+      highAvailability: false
+      networkPolicy: true
+      prometheus: true
+    approverPolicy:
+      enabled: true
+      highAvailability: false
+    trustManager:
+      enabled: true
+      highAvailability: false
+      dedicatedNamespace: cert-manager-trust
+      secretTargets: false
+    csiDriver:
+      enabled: false
+    traefik:
+      enabled: true
+      highAvailability: false
+      acmeResolverEnabled: false
+    issuers:
+      letsEncryptStaging:
+        enabled: false
+        email: pki-operations@example.invalid
+      letsEncryptProduction:
+        enabled: false
+        email: pki-operations@example.invalid
+      internalCa:
+        enabled: false
+        provider: step-ca
+    monitoring:
+      prometheusRules: true
+  adapters:
+    enabled:
+      - cert-manager
+      - trust-manager
+      - traefik-acme
+    acknowledge: []
+    versions:
+      step_ca: ''
+      step_ca_chart: ''
+      openbao_chart: ''
+      openbao_image: ''
+      acme_sh_ref: ''
+      certbot: ''
+      ejbca_image: ''
+      lego: ''
+      dogtag: ''
+      freeipa: ''
+      cfssl: ''
+      dehydrated_ref: ''
+      spire_chart: ''
+      boulder_ref: ''
+      caddy: ''
+      traefik: ''
+      lemur_ref: ''
+      win_acme: ''
+      posh_acme: ''
+    checksums: {}
+    options:
+      traefik-acme:
+        resolverEnabled: false
+      step-ca:
+        installMode: kubernetes
+      openbao-pki:
+        installMode: kubernetes

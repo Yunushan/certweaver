@@ -190,21 +190,35 @@ def gitlab_release_contract(root: Path, document: dict) -> list[str]:
         errors.append(
             "GitLab signing requires its scoped token, release environment and serialization"
         )
+    archive_commands = [
+        f"TZ=UTC git archive --format={suffix} --prefix=certweaver-${{CI_COMMIT_TAG}}/ "
+        f"-o dist/certweaver-${{CI_COMMIT_TAG}}.{suffix} HEAD"
+        for suffix in ("tar.gz", "zip")
+    ]
     expected_script = [
         "python scripts/gitlab-release.py context",
         'python scripts/build-package.py --commit "$CI_COMMIT_SHA"',
         'python scripts/check-package-reproducibility.py --commit "$CI_COMMIT_SHA"',
         "python scripts/check-wheel.py dist/*.whl",
-        "git archive --format=tar.gz --prefix=certweaver-${CI_COMMIT_TAG}/ "
-        + "-o dist/certweaver-${CI_COMMIT_TAG}.tar.gz HEAD",
-        "git archive --format=zip --prefix=certweaver-${CI_COMMIT_TAG}/ "
-        + "-o dist/certweaver-${CI_COMMIT_TAG}.zip HEAD",
+        *archive_commands,
         'python scripts/qualify-release.py dist --tag "$CI_COMMIT_TAG" --commit "$CI_COMMIT_SHA"',
         'python scripts/release-evidence.py dist --tag "$CI_COMMIT_TAG" --commit "$CI_COMMIT_SHA"',
         "python scripts/install-ci-tool.py cosign",
         "python scripts/gitlab-release.py sign --cosign .certweaver/tools/cosign "
         + "--output .certweaver/gitlab-signing-verification.json",
+        "if [ -e qualification-originals.tar.age ] || "
+        "[ -L qualification-originals.tar.age ]; then\n"
+        "  exit 1\n"
+        "fi\n"
+        'if [ -n "${CERTWEAVER_EVIDENCE_RECIPIENT:-}" ]; then\n'
+        "  python scripts/retain-release-originals.py pack dist qualification-originals.tar.age "
+        "\\\n"
+        '    --tag "$CI_COMMIT_TAG" --commit "$CI_COMMIT_SHA" || exit 1\n'
+        "fi",
     ]
+    package_commands = document.get("package", {}).get("script", [])
+    if [command for command in package_commands if "git archive" in command] != archive_commands:
+        errors.append("GitLab package must create both reviewed source archives in UTC")
     if signer.get("script") != expected_script:
         errors.append(
             "GitLab signing must rebuild/qualify its own candidate before signing and verifying"
@@ -218,6 +232,7 @@ def gitlab_release_contract(root: Path, document: dict) -> list[str]:
             "release-evidence/qualification.json",
             "release-evidence/gitlab-provenance.json",
             "release-evidence/gitlab-provenance.sigstore.json",
+            "qualification-originals.tar.age",
         ],
     }:
         errors.append(
@@ -252,10 +267,153 @@ def gitlab_release_contract(root: Path, document: dict) -> list[str]:
     return errors
 
 
+_STAGING_EVENT = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
+_PUBLISH_EVENT = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
+_PUBLICATION_VERIFICATION = r'''test -s "$BUNDLE_PATH"
+release_bundle="$RUNNER_TEMP/release-provenance.jsonl"
+install -m 0600 -- "$BUNDLE_PATH" "$release_bundle"
+for artifact in dist/* release-evidence/qualification.json; do
+  gh attestation verify "$artifact" --bundle "$release_bundle" \
+    --repo "$GITHUB_REPOSITORY" \
+    --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+    --signer-digest "$GITHUB_SHA" --source-digest "$GITHUB_SHA" \
+    --source-ref "$GITHUB_REF" --deny-self-hosted-runners
+done'''
+
+
+def github_staging_provenance_contract(workflow: dict) -> list[str]:
+    errors = []
+    triggers = workflow.get("on", {})
+    dispatch = (triggers.get("workflow_dispatch") or {}).get("inputs", {})
+    if (
+        set(triggers) != {"push", "workflow_dispatch"}
+        or triggers.get("push") != {"tags": ["v*"]}
+        or set(dispatch) != {"expected_commit", "candidate_version"}
+        or any(item.get("required") != "true" or item.get("type") != "string"
+               for item in dispatch.values())
+    ):
+        errors.append("Release requires version-tag pushes and explicit staging dispatch inputs")
+    jobs = workflow["jobs"]
+    admit, build = jobs.get("admit", {}), jobs.get("build", {})
+    admission_steps = admit.get("steps", [])
+    subject = admission_steps[0] if len(admission_steps) == 1 else {}
+    version_env = {"RELEASE_TAG": "${{ needs.admit.outputs.version }}"}
+    if (
+        subject.get("shell") != "bash" or "if" in subject
+        or subject.get("continue-on-error", "false") != "false"
+        or subject.get("env") != {
+            "EXPECTED_COMMIT": "${{ inputs.expected_commit }}",
+            "CANDIDATE_VERSION": "${{ inputs.candidate_version }}",
+            "CERTWEAVER_EVIDENCE_RECIPIENT": "${{ vars.RELEASE_EVIDENCE_AGE_RECIPIENT }}",
+        }
+        or '[[ "$GITHUB_REF" = refs/heads/main && "$GITHUB_SHA" = "$EXPECTED_COMMIT" ]]'
+        not in subject.get("run", "")
+        or (
+            'if [[ ! "${CERTWEAVER_EVIDENCE_RECIPIENT:-}" =~ ^age1[0-9a-z]{58}$ ]]; then\n'
+            '      echo "::error::Set RELEASE_EVIDENCE_AGE_RECIPIENT to an approved age X25519 '
+            'recipient."\n      exit 1\n    fi' not in subject.get("run", "")
+        )
+        or not all(jobs.get(name, {}).get("needs") == ["admit"]
+                   for name in ("quality", "security", "codeql"))
+        or "admit" not in build.get("needs", []) or build.get("env") != version_env
+    ):
+        errors.append("Candidate gates require the reviewed dispatch commit, version and custody")
+    staging = jobs.get("attest-staging", {})
+    if (
+        staging.get("if") != _STAGING_EVENT
+        or set(staging.get("needs", [])) != {"admit", "build"}
+        or staging.get("environment") != "staging-provenance"
+        or staging.get("runs-on") != "ubuntu-latest"
+        or staging.get("permissions") != {
+            "actions": "read", "contents": "read", "attestations": "write", "id-token": "write",
+        }
+        or staging.get("env") != version_env
+    ):
+        errors.append("Staging provenance requires a qualified build and signing-only permissions")
+    markers = []
+    for step in staging.get("steps", []):
+        action, run = step.get("uses", ""), step.get("run", "")
+        options = step.get("with", {})
+        if "if" in step or step.get("continue-on-error", "false") != "false":
+            errors.append("Staging attestation steps must fail closed")
+        if action.startswith("actions/download-artifact@"):
+            markers.append("download")
+            if options != {
+                "artifact-ids": "${{ needs.build.outputs.artifact-id }}",
+                "path": ".certweaver/release-handoff", "merge-multiple": "true",
+                "digest-mismatch": "error",
+            }:
+                errors.append("Staging attestation must consume only the exact qualified handoff")
+        if any(script in run for script in ("check-release.py", "release-evidence.py")):
+            markers.append("identity" if "check-release.py" in run else "evidence")
+            if (
+                step.get("working-directory") != ".certweaver/release-handoff"
+                or not re.fullmatch(
+                    r'python "\$GITHUB_WORKSPACE/scripts/(check-release|release-evidence)\.py" '
+                    r'dist --tag "\$RELEASE_TAG" --commit "\$GITHUB_SHA"', run,
+                )
+            ):
+                errors.append("Staging must verify exact handoff using the checked-out verifier")
+        if action.startswith("actions/attest-build-provenance@"):
+            markers.append("attest")
+            if (
+                step.get("id") != "attest"
+                or options.get("create-storage-record") != "false"
+                or options.get("subject-path", "").split() != [
+                    ".certweaver/release-handoff/dist/*",
+                    ".certweaver/release-handoff/release-evidence/qualification.json",
+                ]
+            ):
+                errors.append("Staging attestation must bind all candidate and evidence bytes")
+        if "gh attestation verify" in run:
+            markers.append("verify")
+            if (
+                step.get("shell") != "bash"
+                or step.get("working-directory") != ".certweaver/release-handoff"
+                or step.get("env", {}).get("BUNDLE_PATH")
+                != "${{ steps.attest.outputs.bundle-path }}"
+                or not all(value in run for value in (
+                    'for artifact in dist/* release-evidence/qualification.json; do',
+                    'gh attestation verify "$artifact" --bundle "$BUNDLE_PATH"',
+                    '--repo "$GITHUB_REPOSITORY"',
+                    '--signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"',
+                    '--signer-digest "$GITHUB_SHA" --source-digest "$GITHUB_SHA"',
+                    '--source-ref "$GITHUB_REF" --deny-self-hosted-runners',
+                    'test -s "$BUNDLE_PATH"',
+                    'install -m 0600 -- "$BUNDLE_PATH" "$RUNNER_TEMP/staging-provenance.jsonl"',
+                ))
+            ):
+                errors.append("Staging must verify the bundle against the exact signer and source")
+        if action.startswith("actions/upload-artifact@"):
+            markers.append("upload")
+            if options != {
+                "name": "staging-attestation",
+                "path": "${{ runner.temp }}/staging-provenance.jsonl",
+                "if-no-files-found": "error", "retention-days": "7",
+            }:
+                errors.append("Staging must retain only the verified bundle with bounded retention")
+        if action and not action.startswith((
+            "actions/checkout@", "actions/setup-python@", "actions/download-artifact@",
+            "actions/attest-build-provenance@", "actions/upload-artifact@",
+        )):
+            errors.append("Staging attestation may not invoke a release publication action")
+        if (
+            action.startswith("actions/checkout@")
+            and options != {"persist-credentials": "false"}
+        ):
+            errors.append("Staging signer must use the running commit without Git credentials")
+    if markers != ["download", "identity", "evidence", "attest", "verify", "upload"]:
+        errors.append("Staging download, verification, attestation and retention order is required")
+    if jobs.get("publish", {}).get("if") != _PUBLISH_EVENT:
+        errors.append("Only a version tag push may reach publication")
+    return errors
+
+
 def check_workflows(root: Path) -> list[str]:
     errors: list[str] = []
     directory = root / ".github/workflows"
     release = load(directory / "release.yml")
+    errors.extend(github_staging_provenance_contract(release))
     jobs = release["jobs"]
     if release.get("permissions") != {"contents": "read"}:
         errors.append("Release workflow must default to contents:read only")
@@ -321,9 +479,11 @@ def check_workflows(root: Path) -> list[str]:
                 ):
                     errors.append("Source vulnerability scan must fail on blocking findings")
     for name, job in jobs.items():
-        if "if" in job or job.get("continue-on-error", "false") != "false":
+        if ("if" in job and name not in {"publish", "attest-staging"}) or job.get(
+            "continue-on-error", "false"
+        ) != "false":
             errors.append(f"Release job {name} cannot bypass success dependencies")
-        if name != "publish" and any(
+        if name not in {"publish", "attest-staging"} and any(
             job.get("permissions", {}).get(p) == "write"
             for p in ("contents", "id-token", "attestations")
         ):
@@ -333,8 +493,14 @@ def check_workflows(root: Path) -> list[str]:
         errors.append("Build must require quality, security and CodeQL success")
     if "build" not in publish.get("needs", []):
         errors.append("Publication must require successful qualified build")
-    if publish.get("environment") != "release":
-        errors.append("Publication must use the release environment")
+    if (
+        publish.get("environment") != "release"
+        or publish.get("runs-on") != "ubuntu-latest"
+        or publish.get("permissions") != {
+            "actions": "read", "contents": "write", "attestations": "write", "id-token": "write",
+        }
+    ):
+        errors.append("Publication requires the release environment and approved permissions")
     build_steps, publish_steps = build.get("steps", []), publish.get("steps", [])
     ci = load(directory / "ci.yml")
     errors.extend(
@@ -417,6 +583,22 @@ def check_workflows(root: Path) -> list[str]:
         or any(i <= qualification[0][0] for i in uploads)
     ):
         errors.append("Shared artifact qualification must succeed before candidate upload")
+    archive_steps = [
+        (i, step) for i, step in enumerate(build_steps) if "git archive" in step.get("run", "")
+    ]
+    expected_archives = [
+        f'TZ=UTC git archive --format={suffix} --prefix="certweaver-${{RELEASE_TAG}}/" '
+        f'-o "dist/certweaver-${{RELEASE_TAG}}.{suffix}" HEAD'
+        for suffix in ("tar.gz", "zip")
+    ]
+    if [step["run"] for _, step in archive_steps] != expected_archives or any(
+        "if" in step or step.get("continue-on-error", "false") != "false"
+        or (qualification and i >= qualification[0][0])
+        for i, step in archive_steps
+    ):
+        errors.append(
+            "GitHub build must create both reviewed source archives in UTC before qualification"
+        )
     for step in build_steps:
         action = step.get("uses", "")
         if action.startswith("softprops/action-gh-release@") or (
@@ -424,13 +606,48 @@ def check_workflows(root: Path) -> list[str]:
             and step.get("with", {}).get("upload-release-assets", "true") != "false"
         ):
             errors.append("Build cannot publish release assets before qualification")
-    if len(uploads) != 1 or build_steps[uploads[0]].get("with", {}).get("path", "").split() != [
+    candidate_uploads = [i for i in uploads if build_steps[i].get("id") == "upload"]
+    if len(candidate_uploads) != 1 or build_steps[candidate_uploads[0]].get(
+        "with", {}
+    ).get("path", "").split() != [
         "dist/*",
         "release-evidence/qualification.json",
     ]:
         errors.append(
             "Candidate handoff must retain only artifacts and derived qualification evidence"
         )
+    encrypted_uploads = [i for i in uploads if i not in candidate_uploads]
+    pack_steps = [
+        (i, step) for i, step in enumerate(build_steps)
+        if "retain-release-originals.py" in step.get("run", "")
+    ]
+    recipient_condition = (
+        "github.event_name == 'workflow_dispatch' || vars.RELEASE_EVIDENCE_AGE_RECIPIENT != ''"
+    )
+    if (
+        len(encrypted_uploads) != 1 or len(pack_steps) != 1
+        or not qualification or not candidate_uploads
+        or not qualification[0][0] < pack_steps[0][0] < encrypted_uploads[0] < candidate_uploads[0]
+        or pack_steps[0][1].get("if") != recipient_condition
+        or pack_steps[0][1].get("continue-on-error", "false") != "false"
+        or pack_steps[0][1].get("env") != {
+            "CERTWEAVER_EVIDENCE_RECIPIENT": "${{ vars.RELEASE_EVIDENCE_AGE_RECIPIENT }}"
+        }
+        or pack_steps[0][1].get("run") != (
+            'python scripts/retain-release-originals.py pack dist '
+            '"$RUNNER_TEMP/qualification-originals.tar.age" '
+            '--tag "$RELEASE_TAG" --commit "$GITHUB_SHA" --bind-custody'
+        )
+        or build_steps[encrypted_uploads[0]].get("if") != recipient_condition
+        or build_steps[encrypted_uploads[0]].get("continue-on-error", "false") != "false"
+        or build_steps[encrypted_uploads[0]].get("with") != {
+            "name": "qualification-originals-encrypted",
+            "path": "${{ runner.temp }}/qualification-originals.tar.age",
+            "if-no-files-found": "error",
+            "retention-days": "7",
+        }
+    ):
+        errors.append("GitHub original evidence must use the separate encrypted upload")
     downloads = [
         s for s in publish_steps if s.get("uses", "").startswith("actions/download-artifact@")
     ]
@@ -470,29 +687,43 @@ def check_workflows(root: Path) -> list[str]:
                 errors.append("Evidence verification must bind the expected tag and source commit")
             markers.append("evidence")
         if action.startswith("actions/attest-build-provenance@"):
-            if step.get("with", {}).get("subject-path", "").split() != [
-                ".certweaver/release-handoff/dist/*",
-                ".certweaver/release-handoff/release-evidence/qualification.json",
-            ]:
+            options = step.get("with", {})
+            if (
+                step.get("id") != "attest"
+                or options.get("create-storage-record") != "false"
+                or options.get("subject-path", "").split() != [
+                    ".certweaver/release-handoff/dist/*",
+                    ".certweaver/release-handoff/release-evidence/qualification.json",
+                ]
+            ):
                 errors.append("Provenance must bind artifacts and derived qualification evidence")
             markers.append("attest")
         if "gh attestation verify" in command:
-            if step.get("working-directory") != ".certweaver/release-handoff":
-                errors.append("Provenance verification must inspect the isolated handoff")
-            if not all(
-                flag in command for flag in ("--repo", "--signer-workflow", "--source-digest")
+            if (
+                step.get("shell") != "bash"
+                or step.get("working-directory") != ".certweaver/release-handoff"
+                or step.get("env") != {
+                    "GH_TOKEN": "${{ github.token }}",
+                    "BUNDLE_PATH": "${{ steps.attest.outputs.bundle-path }}",
+                }
+                or command.rstrip() != _PUBLICATION_VERIFICATION
+            ):
+                errors.append("Publication must verify the generated bundle, signer and source")
+            markers.append("verify")
+        if action.startswith("softprops/action-gh-release@"):
+            options = step.get("with", {})
+            if (
+                options.keys() != {"files", "fail_on_unmatched_files", "target_commitish"}
+                or options.get("files", "").splitlines() != [
+                    ".certweaver/release-handoff/dist/*",
+                    "${{ runner.temp }}/release-provenance.jsonl",
+                ]
+                or options.get("fail_on_unmatched_files") != "true"
+                or options.get("target_commitish") != "${{ github.sha }}"
             ):
                 errors.append(
-                    "Provenance verification must constrain repository, signer and source"
+                    "Public release must require the exact candidate files and verified bundle"
                 )
-            markers.append("verify")
-            if "for artifact in dist/* release-evidence/qualification.json; do" not in command:
-                errors.append("Provenance verification must include qualification evidence")
-        if action.startswith("softprops/action-gh-release@"):
-            if step.get("with", {}).get("files", "").split() != [
-                ".certweaver/release-handoff/dist/*"
-            ]:
-                errors.append("Public release assets must exclude qualification evidence and logs")
             markers.append("publish")
     if markers != ["handoff", "evidence", "attest", "verify", "publish"]:
         errors.append(

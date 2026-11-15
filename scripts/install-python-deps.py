@@ -97,12 +97,22 @@ def pip_command() -> list[str]:
     ]
 
 
-def candidate_requirements(root: Path, wheel: Path, destination: Path) -> Path:
+def candidate_requirements(
+    root: Path, wheel: Path, destination: Path, *, offline_version: str | None = None,
+) -> Path:
     lock = lock_file(root, "runtime")
     wheel_hash = digest(wheel)
+    requirement = f"certweaver @ {wheel.resolve().as_uri()}"
+    if offline_version is not None:
+        if (
+            not re.fullmatch(r"[0-9][A-Za-z0-9.!+_-]*", offline_version)
+            or wheel.name != f"certweaver-{offline_version}-py3-none-any.whl"
+        ):
+            raise ValueError("Offline qualification requires the exact candidate wheel name")
+        requirement = f"certweaver=={offline_version}"
     with destination.open("x", encoding="utf-8", newline="\n") as stream:
         stream.write(lock.read_text(encoding="utf-8").rstrip() + "\n")
-        stream.write(f"certweaver @ {wheel.resolve().as_uri()} --hash=sha256:{wheel_hash}\n")
+        stream.write(f"{requirement} --hash=sha256:{wheel_hash}\n")
     return destination
 
 

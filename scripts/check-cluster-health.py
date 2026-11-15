@@ -49,6 +49,19 @@ def guard(root):
             and not set(tasks[1]).intersection({"ignore_errors", "failed_when"}),
             "Version-changing server reconciliation requires the observed running identity gate",
         )
+        if distribution == "rke2":
+            peer_guard = next((
+                task for task in tasks
+                if task.get("ansible.builtin.include_tasks") == "join-token.yml"
+            ), {})
+            require(
+                peer_guard.get("when") == [
+                    "inventory_hostname in groups.get('cluster_joiners', [])",
+                    "not ansible_check_mode",
+                ]
+                and not set(peer_guard).intersection({"ignore_errors", "failed_when"}),
+                "RKE2 peers must verify the bootstrap server's secure token",
+            )
         flushes = [
             i for i, t in enumerate(tasks) if t.get("ansible.builtin.meta") == "flush_handlers"
         ]
@@ -100,7 +113,33 @@ def guard(root):
                 ],
                 "Deployment must check every changing server before platform preparation",
             )
-            require(len(plays) == 5, "Managed deployment must not prepare hosts in a separate play")
+            if filename == "rke2-ha":
+                require(
+                    len(plays) == 6,
+                    "RKE2 deployment must check the managed VIP on the full fleet before add-ons",
+                )
+                gate = plays[4]
+                include = gate.get("tasks", [])
+                require(
+                    gate.get("hosts") == "cluster_servers"
+                    and "serial" not in gate and "when" not in gate and len(include) == 1
+                    and {k: v for k, v in include[0].items() if k != "name"} == {
+                        "ansible.builtin.include_role": {
+                            "name": "cluster_health", "tasks_from": "rke2-vip.yml",
+                            "apply": {"tags": ["always"]},
+                        },
+                        "when": "certweaver_load_balancer_enabled | bool",
+                        "tags": ["always"],
+                    }
+                    and any(
+                        role.get("role") == "cluster_addons" for role in plays[5].get("roles", [])
+                    ),
+                    "RKE2 deployment must check the managed VIP on the full fleet before add-ons",
+                )
+            else:
+                require(
+                    len(plays) == 5, "Managed deployment must not prepare hosts in a separate play"
+                )
             product = filename.split("-", 1)[0]
             for play, group in zip(
                 plays[2:4], ["cluster_bootstrap", "cluster_joiners"], strict=True
@@ -370,6 +409,10 @@ def verify(root, output, native, supplied):
                     "status": {
                         "conditions": [{"type": "Ready", "status": "True"}],
                         "nodeInfo": {"kubeletVersion": running_version(name)},
+                        "addresses": [{
+                            "type": "InternalIP",
+                            "address": fixture_addresses.get(name, "192.0.2.10"),
+                        }],
                     },
                 }
                 if (
@@ -382,6 +425,12 @@ def verify(root, output, native, supplied):
                     case == "upgrade-node-failure" and name in state["mutated"]
                 ):
                     node["status"]["nodeInfo"]["kubeletVersion"] = "v1.31.13+rke2r2"
+                if case == "wrong-node-address":
+                    node["status"]["addresses"][0]["address"] = "192.0.2.99"
+                if case == "duplicate-node-address":
+                    node["status"]["addresses"] *= 2
+                if case == "missing-node-address":
+                    node["status"]["addresses"] = []
                 if case == "wrong-node":
                     node["metadata"]["name"] = "some-other-node"
                 if case == "wrong-kind":
@@ -492,6 +541,10 @@ def verify(root, output, native, supplied):
         "invalid-node",
         "unsupported-mode",
     ]
+    cases.extend(("wrong-node-address", "duplicate-node-address", "missing-node-address"))
+    fixture_addresses = {
+        "fixture-node": "192.0.2.10", "fixture-peer": "192.0.2.11", "fixture-third": "192.0.2.12",
+    }
     successes = {
         "ready-rke2",
         "ready-k3s",
@@ -503,6 +556,11 @@ def verify(root, output, native, supplied):
         "check-mode",
     }
     try:
+        local_inventory = native / "local-health-inventory.yml"
+        local_inventory.write_text(yaml.safe_dump({"all": {"hosts": {
+            "localhost": {"ansible_connection": "local"},
+            "fixture-node": {"ansible_host": fixture_addresses["fixture-node"]},
+        }}}))
         for case in cases:
             mode = "k3s-ha" if case.endswith("k3s") else "rke2-ha"
             version = "v1.33.12+k3s1" if mode == "k3s-ha" else "v1.33.12+rke2r2"
@@ -537,6 +595,7 @@ def verify(root, output, native, supplied):
                     }
                 },
                 "certweaver_cluster_health_nodes": ["fixture-node"],
+                "ansible_host": fixture_addresses["fixture-node"],
                 "certweaver_cluster_health_api_port": server.server_port,
                 "certweaver_cluster_health_retries": 2,
                 "certweaver_cluster_health_delay": 0,
@@ -591,7 +650,7 @@ def verify(root, output, native, supplied):
             command = [
                 str(Path(sys.executable).with_name("ansible-playbook")),
                 "-i",
-                "localhost,",
+                str(local_inventory),
                 str(playbook),
             ]
             if case == "check-mode":
@@ -680,6 +739,7 @@ def verify(root, output, native, supplied):
         for host in ["fixture-node", "fixture-peer", "fixture-third"]:
             hosts[host] = {
                 "ansible_connection": "local",
+                "ansible_host": fixture_addresses[host],
                 "certweaver_cluster_health_profiles": {
                     "rke2-ha": {
                         "argv": [str(client)],
@@ -782,6 +842,11 @@ def verify(root, output, native, supplied):
             plays[0].pop("roles")
             plays[0]["tasks"] = [copy.deepcopy(observation_task)]
             for play in plays[2:]:
+                # This fixture supplies only local APIs. The managed VIP gate has
+                # its own fleet fixture in tests/test_cluster_health.py.
+                if "roles" not in play:
+                    play["vars"]["certweaver_load_balancer_enabled"] = False
+                    continue
                 roles = play.pop("roles")
                 if "pre_tasks" in play:
                     play["pre_tasks"][0] = copy.deepcopy(observation_task)

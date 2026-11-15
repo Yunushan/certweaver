@@ -15,6 +15,10 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+ORIGINALS = runpy.run_path(
+    str(Path(__file__).resolve().parents[1] / "src/certweaver/release_originals.py")
+)
+
 
 def helpers(root: Path) -> dict:
     return {
@@ -57,63 +61,65 @@ def read_json(path: Path) -> dict:
     return value
 
 
-def package_inventory(pairs) -> dict[str, str]:
-    result = {}
-    for name, version in pairs:
-        if not isinstance(name, str) or not name or not isinstance(version, str) or not version:
-            raise ValueError("Runtime package identity/version is missing")
-        name = re.sub(r"[-_.]+", "-", name).lower()
-        if name in result and result[name] != version:
-            raise ValueError("Contradictory runtime package versions")
-        result[name] = version
-    return result
-
-
-def object_list(value) -> list[dict]:
-    if value is None:
-        return []
-    if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
-        raise ValueError("Qualification report contains a malformed record list")
-    return value
-
-
-def verify_runtime_coverage(runtime: Path, sbom: Path, report: Path, version: str) -> dict:
-    expected = package_inventory(
+def installed_inventory(runtime: Path) -> dict:
+    return ORIGINALS["package_inventory"](
         (dist.metadata.get("Name"), dist.version)
         for dist in importlib.metadata.distributions(path=[str(runtime)])
     )
+
+
+def verify_runtime_install(
+    runtime: Path, work: Path, version: str, wheel: str, lock: bytes,
+) -> dict:
+    expected = installed_inventory(runtime)
     if expected.get("certweaver") != version:
         raise ValueError("Installed candidate metadata is missing or has the wrong version")
-    bill = read_json(sbom)
-    if bill.get("bomFormat") != "CycloneDX":
-        raise ValueError("Runtime SBOM must use CycloneDX")
-    observed_sbom = package_inventory(
-        (c.get("name"), c.get("version"))
-        for c in object_list(bill.get("components"))
-        if c.get("type") == "library" and str(c.get("purl", "")).startswith("pkg:pypi/")
+    reports = {
+        name: read_json(work / name) for name in ("runtime-install.json", "package-build.json")
+    }
+    wheel_digest = reports["package-build.json"]["artifacts"][wheel]
+    actual = ORIGINALS["verify_install_report"](
+        reports["runtime-install.json"], expected, version, wheel_digest,
     )
+    ORIGINALS["verify_dependency_wheels"](actual, lock, reports)
+    return expected
+
+
+def verify_runtime_coverage(runtime: Path, sbom: Path, report: Path, expected: dict) -> None:
+    if installed_inventory(runtime) != expected:
+        raise ValueError("Installed Python inventory changed during qualification")
     data = read_json(report)
-    if (
-        data.get("SchemaVersion") != 2
-        or Path(data.get("ArtifactName", "")).resolve() != runtime.resolve()
-    ):
-        raise ValueError("Vulnerability report identity/schema does not match the runtime")
-    results = object_list(data.get("Results"))
-    observed_scan = package_inventory(
+    if Path(data.get("ArtifactName", "")).resolve() != runtime.resolve():
+        raise ValueError("Vulnerability report target does not match the runtime")
+    verify_report_inventory(expected, read_json(sbom), data)
+
+
+def verify_report_inventory(expected: dict, bill: dict, data: dict) -> None:
+    observed_sbom = ORIGINALS["sbom_inventory"](bill)
+    if type(data.get("SchemaVersion")) is not int or data["SchemaVersion"] != 2:
+        raise ValueError("Unexpected vulnerability report schema")
+    results = ORIGINALS["report_entries"](data.get("Results"))
+    observed_scan = ORIGINALS["package_inventory"](
         (p.get("Name"), p.get("Version"))
         for entry in results
         if entry.get("Type") == "python-pkg"
-        for p in object_list(entry.get("Packages"))
+        for p in ORIGINALS["report_entries"](entry.get("Packages"))
     )
     if expected != observed_sbom or expected != observed_scan:
         raise ValueError("Installed Python inventory, SBOM and vulnerability scan do not agree")
     if any(
         v.get("Severity") in {"HIGH", "CRITICAL"}
         for entry in results
-        for v in object_list(entry.get("Vulnerabilities"))
+        for v in ORIGINALS["report_entries"](entry.get("Vulnerabilities"))
     ):
         raise ValueError("Blocking vulnerabilities remain in the candidate report")
-    return expected
+
+
+def normalize_runtime_sbom(source: Path, destination: Path, version: str) -> None:
+    """Remove generation metadata and bind Syft's directory component to a stable identity."""
+    raw = ORIGINALS["runtime_sbom_bytes"](read_json(source), version)
+    with destination.open("xb") as stream:
+        stream.write(raw)
 
 
 def qualify_release(directory: Path, *, tag: str, commit: str, root: Path) -> dict:
@@ -158,42 +164,56 @@ def qualify_release(directory: Path, *, tag: str, commit: str, root: Path) -> di
     config.write_text("{}\n", encoding="utf-8")
     ignore.write_text("", encoding="utf-8")
     runtime = work / "runtime"
-    requirements = scripts["install-python-deps"]["candidate_requirements"](
-        root, directory / wheel, work / "candidate-runtime.lock"
+    installer = scripts["install-python-deps"]
+    runtime_lock = installer["lock_file"](root, "runtime").read_bytes()
+    requirements = installer["candidate_requirements"]
+    download_lock = requirements(root, directory / wheel, work / "candidate-runtime-download.lock")
+    install_lock = requirements(
+        root, directory / wheel, work / "candidate-runtime.lock", offline_version=version,
+    )
+    wheelhouse = work / "wheelhouse"
+    wheelhouse.mkdir()
+    pip = [sys.executable, "-I", "-m", "pip"]
+    locked = ["--no-input", "--disable-pip-version-check", "--only-binary=:all:",
+              "--require-hashes", "--no-cache-dir"]
+    run_stage(
+        "runtime-download",
+        [*pip, "download", *locked, "--index-url", "https://pypi.org/simple",
+         "--dest", str(wheelhouse), "-r", str(download_lock)],
+        root=root,
+        work=work,
     )
     run_stage(
         "runtime-install",
         [
-            sys.executable,
-            "-I",
-            "-m",
-            "pip",
-            "install",
-            "--no-input",
-            "--disable-pip-version-check",
-            "--only-binary=:all:",
-            "--require-hashes",
-            "--no-cache-dir",
+            *pip, "install", *locked,
             "--no-compile",
-            "--index-url",
-            "https://pypi.org/simple",
+            "--no-index",
+            "--find-links",
+            str(wheelhouse),
             "--target",
             str(runtime),
             "--report",
             str(work / "runtime-install.json"),
             "-r",
-            str(requirements),
+            str(install_lock),
         ],
         root=root,
         work=work,
     )
+    inventory = verify_runtime_install(runtime, work, version, wheel, runtime_lock)
     sbom = directory / f"certweaver-{tag}.sbom.cdx.json"
+    raw_sbom = work / "syft-runtime.sbom.cdx.json"
     run_stage(
         "runtime-sbom",
-        [str(tools["syft"]), "scan", f"dir:{runtime}", "-o", f"cyclonedx-json={sbom}"],
+        [
+            str(tools["syft"]), "scan", f"dir:{runtime}", "--source-name", "certweaver-runtime",
+            "--source-version", version, "-o", f"cyclonedx-json={raw_sbom}",
+        ],
         root=root,
         work=work,
     )
+    normalize_runtime_sbom(raw_sbom, sbom, version)
     scanner = scripts["check-secret-scanner"]["qualify_scanner"](str(tools["trivy"]))
     (work / "scanner-qualification.json").write_text(
         json.dumps(scanner, indent=2), encoding="utf-8"
@@ -235,9 +255,7 @@ def qualify_release(directory: Path, *, tag: str, commit: str, root: Path) -> di
         root=root,
         work=work,
     )
-    inventory = verify_runtime_coverage(
-        runtime, sbom, work / "runtime-vulnerabilities.json", version
-    )
+    verify_runtime_coverage(runtime, sbom, work / "runtime-vulnerabilities.json", inventory)
     run_stage(
         "artifact-secrets",
         [
@@ -269,7 +287,8 @@ def qualify_release(directory: Path, *, tag: str, commit: str, root: Path) -> di
     if (
         secret_report.get("SchemaVersion") != 2
         or Path(secret_report.get("ArtifactName", "")).resolve() != (work / "inspection").resolve()
-        or any(entry.get("Secrets") for entry in object_list(secret_report.get("Results")))
+        or any(entry.get("Secrets")
+               for entry in ORIGINALS["report_entries"](secret_report.get("Results")))
     ):
         raise ValueError("Artifact secret report is incomplete, mismatched or contains findings")
     artifacts = {}

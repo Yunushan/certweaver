@@ -1,0 +1,147 @@
+---
+# Internal prototype: records a candidate, never approves cluster identity.
+- name: Require explicitly approved observation inputs
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_identity_observation_authorized | default(false) is sameas true
+      - certweaver_openssl_path is defined
+      - certweaver_openssl_sha256 is defined
+      - certweaver_etcdctl_path is defined
+      - certweaver_etcdctl_sha256 is defined
+      - certweaver_kubeadm_expected_address is defined
+      - certweaver_kubeadm_expected_server is defined
+      - certweaver_kubeadm_identity_candidate_path is defined
+      - certweaver_kubeadm_identity_candidate_path is match('^/[^\n]+$')
+    fail_msg: Identity observation requires explicitly approved tools, topology and candidate path.
+
+- name: Inspect protected Kubernetes configuration directories
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: false
+  loop: [/etc, /etc/kubernetes, /etc/kubernetes/pki]
+  register: certweaver_kubeadm_identity_dirs
+
+- name: Require root-owned non-writable configuration directories
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists
+      - item.stat.isdir | default(false)
+      - not (item.stat.islnk | default(true))
+      - item.stat.uid == 0
+      - item.stat.mode in ['0700', '0750', '0755']
+    fail_msg: Kubernetes configuration directories are not sufficiently protected.
+  loop: "{{ certweaver_kubeadm_identity_dirs.results }}"
+
+- name: Inspect the initial Kubernetes CA certificate
+  ansible.builtin.stat:
+    path: /etc/kubernetes/pki/ca.crt
+    follow: false
+  register: certweaver_kubeadm_identity_ca_stat
+
+- name: Require a root-owned, non-writable CA certificate
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_identity_ca_stat.stat.exists
+      - certweaver_kubeadm_identity_ca_stat.stat.isreg | default(false)
+      - not (certweaver_kubeadm_identity_ca_stat.stat.islnk | default(true))
+      - certweaver_kubeadm_identity_ca_stat.stat.uid == 0
+      - certweaver_kubeadm_identity_ca_stat.stat.mode in ['0600', '0640', '0644']
+      - certweaver_kubeadm_identity_ca_stat.stat.nlink == 1
+      - certweaver_kubeadm_identity_ca_stat.stat.size | int <= 65536
+    fail_msg: Initial Kubernetes CA certificate is missing or unsafe.
+
+- name: Observe the initial identity without approving it
+  when: not ansible_check_mode
+  block:
+    - name: Read the initial CA certificate
+      ansible.builtin.slurp:
+        src: /etc/kubernetes/pki/ca.crt
+      register: certweaver_kubeadm_identity_ca
+      no_log: true
+
+    - name: Create a private temporary identity helper directory
+      ansible.builtin.tempfile:
+        state: directory
+        path: /run
+        prefix: certweaver-identity-
+      register: certweaver_kubeadm_identity_tmp
+
+    - name: Stage the identity observation helper
+      ansible.builtin.copy:
+        src: observe.py
+        dest: "{{ certweaver_kubeadm_identity_tmp.path }}/observe.py"
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Stage the pinned etcd client wrapper
+      ansible.builtin.copy:
+        src: "{{ role_path }}/../kubeadm_etcd_health/files/verify-etcd.py"
+        dest: "{{ certweaver_kubeadm_identity_tmp.path }}/verify-etcd.py"
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Read initial linearizable etcd membership over local mutual TLS
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - "{{ certweaver_kubeadm_identity_tmp.path }}/verify-etcd.py"
+          - run
+          - "{{ certweaver_etcdctl_path }}"
+          - "{{ certweaver_etcdctl_sha256 }}"
+          - member
+          - https://127.0.0.1:2379
+      register: certweaver_kubeadm_initial_membership
+      retries: 12
+      delay: 5
+      until: certweaver_kubeadm_initial_membership.rc == 0
+      changed_when: false
+      no_log: true
+
+    - name: Derive the unapproved cluster identity candidate
+      ansible.builtin.command:
+        argv: [/usr/bin/python3, "{{ certweaver_kubeadm_identity_tmp.path }}/observe.py"]
+        stdin: >-
+          {{ {'bootstrapNode': inventory_hostname, 'bootstrapAddress': certweaver_kubeadm_expected_address,
+              'apiEndpoint': certweaver_kubeadm_expected_server,
+              'membership': certweaver_kubeadm_initial_membership.stdout | from_json,
+              'openssl': certweaver_openssl_path, 'opensslSHA256': certweaver_openssl_sha256,
+              'caPEMBase64': certweaver_kubeadm_identity_ca.content} | to_json }}
+        stdin_add_newline: false
+      register: certweaver_kubeadm_identity_observed
+      changed_when: false
+      no_log: true
+
+    - name: Observe the HA upload Secret UID through the newly pinned API
+      ansible.builtin.include_role:
+        name: kubeadm_api_health
+      vars:
+        certweaver_kubeadm_ca_certificate_sha256: >-
+          {{ (certweaver_kubeadm_identity_observed.stdout | from_json).caCertificateSHA256 }}
+        certweaver_kubeadm_health_node: "{{ inventory_hostname }}"
+        certweaver_kubeadm_health_address: "{{ certweaver_kubeadm_expected_address }}"
+        certweaver_kubeadm_health_phase: registered
+        certweaver_kubeadm_observe_upload_secret: true
+      when: certweaver_kubeadm_observe_ha_upload | default(false)
+
+    - name: Write the candidate once into a private controller directory
+      ansible.builtin.command:
+        argv: ["{{ ansible_playbook_python }}", "{{ role_path }}/files/write-candidate.py"]
+        stdin: >-
+          {{ {'destination': certweaver_kubeadm_identity_candidate_path,
+              'candidate': (certweaver_kubeadm_identity_observed.stdout | from_json) |
+              combine({'uploadSecretUID': certweaver_kubeadm_api_health_result.stdout}
+                if certweaver_kubeadm_observe_ha_upload | default(false) else {})} | to_json }}
+        stdin_add_newline: false
+      delegate_to: localhost
+      become: false
+      changed_when: true
+      no_log: true
+
+  always:
+    - name: Remove the temporary identity helpers
+      ansible.builtin.file:
+        path: "{{ certweaver_kubeadm_identity_tmp.path }}"
+        state: absent
+      when: certweaver_kubeadm_identity_tmp.path is defined

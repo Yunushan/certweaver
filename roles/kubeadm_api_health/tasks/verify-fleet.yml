@@ -1,0 +1,30 @@
+---
+- name: Verify approved etcd membership and health
+  ansible.builtin.include_role:
+    name: kubeadm_etcd_health
+
+- name: Verify every approved node is Ready on the intended API
+  ansible.builtin.include_tasks: main.yml
+  loop: "{{ groups['kubeadm_nodes'] }}"
+  loop_control:
+    loop_var: certweaver_cleanup_node
+  vars:
+    certweaver_kubeadm_health_node: "{{ certweaver_cleanup_node }}"
+    certweaver_kubeadm_health_address: >-
+      {{ hostvars[certweaver_cleanup_node].certweaver_kubeadm_expected_address }}
+    certweaver_kubeadm_expected_role: >-
+      {{ 'control-plane' if certweaver_cleanup_node in groups['kubeadm_control_planes'] else 'worker' }}
+    certweaver_kubeadm_health_phase: ready
+
+- name: Verify each HA control-plane API backend directly with pinned TLS
+  ansible.builtin.include_tasks: main.yml
+  loop: "{{ groups['kubeadm_control_planes'] }}"
+  loop_control:
+    loop_var: certweaver_backend_node
+  vars:
+    certweaver_kubeadm_health_node: "{{ certweaver_backend_node }}"
+    certweaver_kubeadm_health_address: >-
+      {{ hostvars[certweaver_backend_node].certweaver_kubeadm_expected_address }}
+    certweaver_kubeadm_health_phase: ready
+    certweaver_kubeadm_direct_backend: true
+  when: groups['kubeadm_control_planes'] | length > 1

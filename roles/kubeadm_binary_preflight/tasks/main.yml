@@ -1,0 +1,88 @@
+---
+- name: Require approved Kubernetes executable identities
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubeadm_binary is defined
+      - certweaver_kubeadm_binary_sha256 is defined
+      - certweaver_kubelet_binary is defined
+      - certweaver_kubelet_binary_sha256 is defined
+      - certweaver_kubeadm_expected_version is defined
+    fail_msg: Approved kubeadm and kubelet binary paths, hashes and version are required.
+
+- name: Inspect the loaded kubelet service state
+  ansible.builtin.command:
+    argv: [systemctl, show, --property=LoadState, --value, kubelet.service]
+  register: certweaver_kubelet_load_state
+  changed_when: false
+  check_mode: false
+
+- name: Inspect whether the kubelet service needs a daemon reload
+  ansible.builtin.command:
+    argv: [systemctl, show, --property=NeedDaemonReload, --value, kubelet.service]
+  register: certweaver_kubelet_needs_reload
+  changed_when: false
+  check_mode: false
+
+- name: Inspect the loaded kubelet service executable
+  ansible.builtin.command:
+    argv: [systemctl, show, --property=ExecStart, --value, kubelet.service]
+  register: certweaver_kubelet_exec_start
+  changed_when: false
+  check_mode: false
+  no_log: true
+
+- name: Require the loaded kubelet service to use the approved executable
+  ansible.builtin.assert:
+    that:
+      - certweaver_kubelet_load_state.stdout | trim == 'loaded'
+      - certweaver_kubelet_needs_reload.stdout | trim == 'no'
+      - >-
+        (certweaver_kubelet_exec_start.stdout | trim).startswith(
+          '{ path=' + certweaver_kubelet_binary + ' ; argv[]=')
+      - "(certweaver_kubelet_exec_start.stdout | trim).count('{ path=') == 1"
+      - "'\\n' not in (certweaver_kubelet_exec_start.stdout | trim)"
+      - (certweaver_kubelet_exec_start.stdout | trim).endswith(' }')
+    fail_msg: Loaded kubelet service is missing, stale or does not use the approved executable.
+  no_log: true
+
+- name: Verify pinned Kubernetes binaries
+  when: not ansible_check_mode
+  block:
+    - name: Create a temporary binary verifier
+      ansible.builtin.tempfile:
+        state: file
+        path: /run
+        prefix: certweaver-binary-verifier-
+      register: certweaver_kubeadm_binary_verifier
+
+    - name: Stage the binary verifier
+      ansible.builtin.copy:
+        src: verify-binaries.py
+        dest: "{{ certweaver_kubeadm_binary_verifier.path }}"
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Compare installed binary identities and versions
+      ansible.builtin.command:
+        argv: [/usr/bin/python3, "{{ certweaver_kubeadm_binary_verifier.path }}"]
+        stdin: >-
+          {{ {'kubeadm': certweaver_kubeadm_binary,
+              'kubeadmSHA256': certweaver_kubeadm_binary_sha256,
+              'kubelet': certweaver_kubelet_binary,
+              'kubeletSHA256': certweaver_kubelet_binary_sha256,
+              'version': certweaver_kubeadm_expected_version} | to_json }}
+        stdin_add_newline: false
+      changed_when: false
+      no_log: true
+  always:
+    - name: Remove the temporary binary verifier
+      ansible.builtin.file:
+        path: "{{ certweaver_kubeadm_binary_verifier.path }}"
+        state: absent
+      when: certweaver_kubeadm_binary_verifier.path is defined
+
+- name: Explain binary verification in check mode
+  ansible.builtin.debug:
+    msg: Check mode does not execute the binary version checks.
+  when: ansible_check_mode

@@ -21,7 +21,8 @@ spec:
     k3s: v1.36.5+k3s1
     helm: v3.21.2
     certManager: v1.21.3
-    approverPolicy: v0.26.0
+    approverPolicy: v0.29.0
+    approverPolicyImageDigest: sha256:b516dba9e41d8e29957fa8f16479fb109741f7d3f418ef6aa2b47221dfdd5ef3
     trustManager: v0.23.0
     csiDriver: v0.15.0
     traefikChart: 41.0.0
@@ -31,7 +32,7 @@ spec:
     # Archive digests observed from official sources; production trust/support approval remains required.
     chartChecksums:
       certManager: sha256:9ec67938b2981d8b333af61b3fcf53e26b4f6f5deb7ccda3de4ea116bb373a17
-      approverPolicy: sha256:caac7b683cd2bb8f2b3f16320125cb92b68723456eb99209ea60cee7e29ae3f2
+      approverPolicy: sha256:26ed4380e709a6e0ef87bd9a5e4633806f66bc39896977143be17e2e4aa9d766
       trustManager: sha256:5faeb8fc29ddd958e86ecece947f974b400b408340e18e9c521b2167cac21c8e
       csiDriver: sha256:2ef022ee88e703167c4a4c05265469f02ad35a3b492f58716078b2e838eaf550
       traefik: sha256:2298d71aae3992a26d3317c8582e886e22f25f78386ec3332e76eda970c46796

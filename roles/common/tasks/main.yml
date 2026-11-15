@@ -188,6 +188,24 @@
     - certweaver_manage_firewalld | bool
     - certweaver_load_balancer_enabled | bool
 
+- name: Permit cluster servers to reach the managed coordination VIP ports
+  ansible.posix.firewalld:
+    rich_rule: >-
+      rule family="ipv4" source address="{{ hostvars[item.0].ansible_host }}/32"
+      destination address="{{ certweaver_vip }}/32"
+      port port="{{ item.1 }}" protocol="tcp" accept
+    permanent: true
+    immediate: true
+    state: enabled
+  loop: >-
+    {{ groups.get('cluster_servers', []) | product(
+       [certweaver_registration_front_port, certweaver_api_front_port] if certweaver_mode == 'rke2-ha'
+       else [certweaver_registration_front_port]) | list }}
+  when:
+    - certweaver_manage_firewalld | bool
+    - certweaver_load_balancer_enabled | bool
+    - certweaver_load_balancer_colocated | bool
+
 - name: Permit public ingress VIP ports from configured ingress networks
   ansible.posix.firewalld:
     rich_rule: >-

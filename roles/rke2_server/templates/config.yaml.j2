@@ -1,11 +1,17 @@
-token: {{ lookup('ansible.builtin.file', certweaver_rke2_token_file) | trim | to_json }}
+token: {{ (certweaver_rke2_secure_token.content | b64decode | trim
+    if inventory_hostname in groups.get('cluster_joiners', []) else certweaver_rke2_configured_token) | to_json }}
 {% if inventory_hostname in groups.get('cluster_joiners', []) %}
 server: https://{{ certweaver_vip }}:{{ certweaver_registration_front_port }}
 {% endif %}
 tls-san:
+  - {{ ansible_host | to_json }}
   - {{ certweaver_vip | to_json }}
 {% if certweaver_vip_dns | length > 0 %}
   - {{ certweaver_vip_dns | to_json }}
+{% endif %}
+{% if certweaver_haproxy_api_readiness is defined and
+      certweaver_haproxy_api_readiness.serverName != certweaver_vip_dns %}
+  - {{ certweaver_haproxy_api_readiness.serverName | to_json }}
 {% endif %}
 write-kubeconfig-mode: {{ certweaver_rke2_write_kubeconfig_mode | to_json }}
 cni: {{ certweaver_rke2_cni | to_json }}
@@ -13,6 +19,8 @@ secrets-encryption: {{ certweaver_rke2_secrets_encryption | bool | lower }}
 selinux: {{ certweaver_rke2_selinux | bool | lower }}
 protect-kernel-defaults: {{ certweaver_rke2_protect_kernel_defaults | bool | lower }}
 node-name: {{ inventory_hostname | to_json }}
+node-ip: {{ ansible_host | to_json }}
+advertise-address: {{ ansible_host | to_json }}
 node-label:
   - "node.certweaver.io/platform=true"
   - "node.certweaver.io/role=server"

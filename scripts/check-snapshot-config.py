@@ -109,7 +109,7 @@ def guard(root):
     for name in ["rke2-ha", "upgrade"]:
         first = load(root / f"playbooks/{name}.yml")[0]
         require(
-            len(first.get("pre_tasks", [])) == 1
+            bool(first.get("pre_tasks"))
             and caller(first["pre_tasks"][0])
             and first.get("hosts") == "cluster_servers"
             and first.get("any_errors_fatal") is True,

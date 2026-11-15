@@ -10,10 +10,20 @@ These are dated upstream observations, not organizational production approval.
 The [cert-manager support table](https://cert-manager.io/docs/releases/) lists
 Kubernetes 1.33–1.36 as supported and tested for cert-manager 1.21. Its 1.20
 line covers 1.32–1.35. The examples therefore advance both distribution and
-cert-manager together. The unchanged approver-policy 0.26.0, trust-manager
+cert-manager together. Trust-manager
 0.23.0, CSI Driver 0.15.0 and Traefik chart 41.0.0 have passed offline chart
 schema/template checks with the new Kubernetes target. This does not establish
 their complete supported-platform matrix, image safety or running behavior.
+
+On 2026-11-13 the examples moved approver-policy to **v0.29.0** with
+independent SHA-256 pins for the Helm chart archive and controller image index.
+The v0.27.0 release fixed two CSR policy bypasses present in v0.26.0.
+The v0.29.0 release also removes trust in compromised eMudhra intermediates.
+Enabled deployments require a stable v0.29.0 or later and a reviewed image
+digest. Verify the chart, image and behavior on the selected cluster before
+accepting the update for the launch.
+[Policy fixes](https://github.com/cert-manager/approver-policy/releases/tag/v0.27.0),
+[v0.29.0 release](https://github.com/cert-manager/approver-policy/releases/tag/v0.29.0).
 
 Sources: [RKE2 stable channel](https://update.rke2.io/v1-release/channels),
 [K3s stable channel](https://update.k3s.io/v1-release/channels),

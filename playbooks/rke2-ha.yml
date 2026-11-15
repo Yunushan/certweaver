@@ -9,6 +9,14 @@
       ansible.builtin.include_role:
         name: snapshot_config
       tags: [always]
+    - name: Validate all provisioned HAProxy probe credentials before platform changes
+      ansible.builtin.include_role:
+        name: haproxy_keepalived
+        tasks_from: readiness.yml
+        apply:
+          tags: [always]
+      when: certweaver_haproxy_api_readiness is defined
+      tags: [always]
   roles:
     - role: cluster_version
 
@@ -81,6 +89,22 @@
       tags: [load-balancer]
     - role: rke2_server
       tags: [rke2]
+
+- name: Verify managed RKE2 VIP and shared cluster identity before add-ons
+  hosts: cluster_servers
+  become: true
+  gather_facts: false
+  strategy: ansible.builtin.linear
+  any_errors_fatal: true
+  tasks:
+    - name: Check the managed RKE2 VIP from all servers
+      ansible.builtin.include_role:
+        name: cluster_health
+        tasks_from: rke2-vip.yml
+        apply:
+          tags: [always]
+      when: certweaver_load_balancer_enabled | bool
+      tags: [always]
 
 - name: Install cluster certificate platform
   hosts: cluster_servers

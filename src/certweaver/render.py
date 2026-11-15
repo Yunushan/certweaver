@@ -6,13 +6,17 @@ from typing import Any
 
 import yaml
 
-from .config import _get
+from .config import _get, keepalived_priority
 from .installation import backend, options_for_host
 from .registry import load_registry
 
 
 class _IndentDumper(yaml.SafeDumper):
     """Emit readable, indented block sequences for generated inventories."""
+
+    def ignore_aliases(self, data: Any) -> bool:
+        # Each generated group carries its explicit members and variables on disk.
+        return True
 
     def increase_indent(self, flow: bool = False, indentless: bool = False) -> None:
         return super().increase_indent(flow, False)
@@ -53,6 +57,18 @@ def _adapter_version_defaults() -> dict[str, str]:
         "win_acme": "",
         "posh_acme": "",
     }
+
+
+def playbook_for_mode(mode: str) -> str:
+    return {
+        "rke2-ha": "rke2-ha.yml",
+        "k3s-ha": "k3s-ha.yml",
+        "existing-kubernetes": "addons.yml",
+        "standalone": "standalone.yml",
+        "docker": "docker.yml",
+        "raw": "standalone.yml",
+        "windows": "windows.yml",
+    }[mode]
 
 
 def inventory_from_config(config: dict[str, Any]) -> dict[str, Any]:
@@ -109,6 +125,7 @@ def inventory_from_config(config: dict[str, Any]) -> dict[str, Any]:
         "certweaver_chart_checksums": versions.get("chartChecksums", {}),
         "certweaver_cert_manager_version": versions.get("certManager"),
         "certweaver_approver_policy_version": versions.get("approverPolicy"),
+        "certweaver_approver_policy_image_digest": versions.get("approverPolicyImageDigest", ""),
         "certweaver_trust_manager_version": versions.get("trustManager"),
         "certweaver_csi_driver_version": versions.get("csiDriver"),
         "certweaver_addons": addons,
@@ -172,6 +189,15 @@ def inventory_from_config(config: dict[str, Any]) -> dict[str, Any]:
     if "kubeconfigOutput" in platform:
         common_vars["certweaver_local_kubeconfig_path"] = platform["kubeconfigOutput"]
 
+    if "certManagerImageDigests" in versions:
+        common_vars["certweaver_cert_manager_image_digests"] = versions["certManagerImageDigests"]
+
+    readiness = lb.get("apiReadiness")
+    if readiness is not None:
+        common_vars["certweaver_haproxy_api_readiness"] = {
+            key: readiness[key] for key in ("serverName", "serverCaSHA256", "clientCaSHA256")
+        }
+
     all_hosts: dict[str, Any] = {}
     bootstrap_hosts: dict[str, Any] = {}
     joiner_hosts: dict[str, Any] = {}
@@ -180,9 +206,13 @@ def inventory_from_config(config: dict[str, Any]) -> dict[str, Any]:
             "ansible_host": node["address"],
             "ansible_user": node.get("ansibleUser", node.get("sshUser", "rocky")),
             "ansible_port": node.get("sshPort", 22),
-            "keepalived_priority": node.get("keepalivedPriority", 150 - idx * 10),
+            "keepalived_priority": keepalived_priority(node, idx),
             "certweaver_node_interface": node.get("interface", vip.get("interface")),
         }
+        if readiness is not None:
+            host_vars["certweaver_haproxy_readiness_client_sha256"] = (
+                readiness["clientPEMSHA256"][node["name"]]
+            )
         resolved_options = {
             slug: options_for_host(adapters.get("options", {}).get(slug, {}), node["name"])
             for slug in adapters.get("enabled", [])

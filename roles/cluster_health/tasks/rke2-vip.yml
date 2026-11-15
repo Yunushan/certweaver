@@ -1,0 +1,210 @@
+---
+- name: Require the reviewed RKE2 API and registration endpoints and full fleet
+  ansible.builtin.assert:
+    that:
+      - certweaver_mode == 'rke2-ha'
+      - ansible_play_hosts_all | sort == groups['cluster_servers'] | sort
+      - certweaver_vip is match('^(?:[0-9]{1,3}\.){3}[0-9]{1,3}\Z')
+      - certweaver_vip.split('.') | map('int') | max <= 255
+      - certweaver_vip_prefix_length is integer
+      - 1 <= certweaver_vip_prefix_length <= 32
+      - certweaver_api_front_port is integer
+      - 1 <= certweaver_api_front_port <= 65535
+      - certweaver_registration_front_port is integer
+      - 1 <= certweaver_registration_front_port <= 65535
+      - certweaver_api_front_port != certweaver_registration_front_port
+      - ansible_host is string
+      - ansible_host is match('^(?:[0-9]{1,3}\.){3}[0-9]{1,3}\Z')
+      - ansible_host.split('.') | map('int') | max <= 255
+      - ansible_host != certweaver_vip
+      - certweaver_node_interface is string
+      - certweaver_node_interface | length > 0
+    fail_msg: The managed RKE2 VIP check requires the reviewed endpoints and every server.
+
+- name: Verify the live RKE2 VIP path with the distribution client
+  when: not ansible_check_mode
+  vars:
+    certweaver_rke2_vip_client: "{{ certweaver_cluster_health_profiles['rke2-ha'] }}"
+    certweaver_rke2_vip_argv: >-
+      {{ certweaver_rke2_vip_client.argv + ['--kubeconfig=' + certweaver_rke2_vip_client.kubeconfig,
+         '--request-timeout=' + certweaver_cluster_health_request_timeout] }}
+    certweaver_rke2_vip_server: "https://{{ certweaver_vip }}:{{ certweaver_api_front_port }}"
+  environment:
+    HTTP_PROXY: ""
+    HTTPS_PROXY: ""
+    ALL_PROXY: ""
+    http_proxy: ""
+    https_proxy: ""
+    all_proxy: ""
+  block:
+    - name: Read IPv4 interface addresses on each RKE2 server
+      ansible.builtin.command:
+        argv: [/usr/sbin/ip, -j, -4, address, show]
+      register: certweaver_rke2_vip_addresses
+      changed_when: false
+      timeout: 10
+
+    - name: Count local VIP assignments and approved assignments
+      ansible.builtin.set_fact:
+        certweaver_rke2_vip_count: >-
+          {{ certweaver_rke2_vip_interfaces | map(attribute='addr_info') | flatten |
+             selectattr('local', 'equalto', certweaver_vip) | list | length }}
+        certweaver_rke2_vip_approved_count: >-
+          {{ certweaver_rke2_vip_interfaces | selectattr('ifname', 'equalto', certweaver_node_interface) |
+             map(attribute='addr_info') | flatten |
+             selectattr('local', 'equalto', certweaver_vip) |
+             selectattr('prefixlen', 'equalto', certweaver_vip_prefix_length) | list | length }}
+      vars:
+        certweaver_rke2_vip_interfaces: >-
+          {{ certweaver_rke2_vip_addresses.stdout | from_json | selectattr('addr_info', 'defined') | list }}
+
+    - name: Require one VIP assignment across the fleet on the reviewed interface and prefix
+      ansible.builtin.assert:
+        that:
+          - certweaver_rke2_vip_count | int == certweaver_rke2_vip_approved_count | int
+          - >-
+            groups['cluster_servers'] | map('extract', hostvars, 'certweaver_rke2_vip_count') |
+            map('int') | sum == 1
+        fail_msg: The managed RKE2 VIP must have exactly one owner on an approved interface and prefix.
+
+    - name: Wait for the registration listener from each RKE2 server
+      ansible.builtin.wait_for:
+        host: "{{ certweaver_vip }}"
+        port: "{{ certweaver_registration_front_port }}"
+        connect_timeout: 3
+        timeout: 30
+
+    - name: Read only the selected RKE2 kubeconfig context with credentials redacted
+      ansible.builtin.command:
+        argv: "{{ certweaver_rke2_vip_argv + ['config', 'view', '--minify', '--output=json'] }}"
+      register: certweaver_rke2_vip_config
+      changed_when: false
+      timeout: 20
+      no_log: true
+
+    - name: Require RKE2 kubeconfig TLS validation and direct endpoint identity
+      ansible.builtin.assert:
+        that:
+          - certweaver_rke2_vip_clusters | length == 1
+          - not (certweaver_rke2_vip_clusters[0]['cluster'].get('insecure-skip-tls-verify', false) | bool)
+          - certweaver_rke2_vip_clusters[0]['cluster'].get('proxy-url', '') == ''
+          - certweaver_rke2_vip_clusters[0]['cluster'].get('tls-server-name', '') == ''
+        quiet: true
+      vars:
+        certweaver_rke2_vip_clusters: "{{ (certweaver_rke2_vip_config.stdout | from_json).get('clusters', []) }}"
+      no_log: true
+
+    - name: Wait for authenticated Kubernetes API readiness through the RKE2 VIP from every server
+      ansible.builtin.command:
+        argv: >-
+          {{ certweaver_rke2_vip_argv + ['--server=' + certweaver_rke2_vip_server, 'get', '--raw=/readyz'] }}
+      register: certweaver_rke2_vip_ready
+      changed_when: false
+      retries: 5
+      delay: 3
+      until:
+        - certweaver_rke2_vip_ready.rc == 0
+        - certweaver_rke2_vip_ready.stdout | trim == 'ok'
+
+    - name: Read the Kubernetes system namespace identity through the local API and the VIP
+      ansible.builtin.command:
+        argv: >-
+          {{ certweaver_rke2_vip_argv + ['--server=' + item, 'get', '--raw=/api/v1/namespaces/kube-system'] }}
+      loop:
+        - https://127.0.0.1:6443
+        - "{{ certweaver_rke2_vip_server }}"
+      register: certweaver_rke2_vip_uids
+      changed_when: false
+      timeout: 20
+
+    - name: Bind both API paths to one observed cluster across all RKE2 servers
+      ansible.builtin.assert:
+        that:
+          - certweaver_rke2_local_uid is match('^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z')
+          - >-
+            certweaver_rke2_vip_namespaces |
+            selectattr('apiVersion', 'equalto', 'v1') |
+            selectattr('kind', 'equalto', 'Namespace') |
+            selectattr('metadata.name', 'equalto', 'kube-system') |
+            list | length == 2
+          - certweaver_rke2_local_uid == certweaver_rke2_vip_namespaces[1].metadata.uid
+          - >-
+            certweaver_rke2_local_uid ==
+            (hostvars[groups['cluster_bootstrap'][0]].certweaver_rke2_vip_uids.results[0].stdout |
+             from_json).metadata.uid
+        fail_msg: The local and load-balanced RKE2 APIs must identify the same cluster on all servers.
+      vars:
+        certweaver_rke2_vip_namespaces: >-
+          {{ certweaver_rke2_vip_uids.results | map(attribute='stdout') | map('from_json') | list }}
+        certweaver_rke2_local_uid: "{{ certweaver_rke2_vip_namespaces[0].metadata.uid }}"
+
+    - name: Verify every API backend directly from the current VIP owner
+      when: certweaver_rke2_vip_count | int == 1
+      block:
+        - name: Verify TLS and readiness on every exact RKE2 backend
+          ansible.builtin.command:
+            argv: >-
+              {{ certweaver_rke2_vip_argv +
+                 ['--server=https://' + hostvars[item].ansible_host + ':6443', 'get', '--raw=/readyz'] }}
+          loop: "{{ groups['cluster_servers'] }}"
+          register: certweaver_rke2_backend_ready
+          changed_when: false
+          retries: 3
+          delay: 2
+          until:
+            - certweaver_rke2_backend_ready.rc == 0
+            - certweaver_rke2_backend_ready.stdout | trim == 'ok'
+
+        - name: Confirm every RKE2 backend belongs to the verified cluster
+          ansible.builtin.command:
+            argv: >-
+              {{ certweaver_rke2_vip_argv +
+                 ['--server=https://' + hostvars[item].ansible_host + ':6443',
+                  'get', '--raw=/api/v1/namespaces/kube-system'] }}
+          loop: "{{ groups['cluster_servers'] }}"
+          register: certweaver_rke2_backend_namespace
+          changed_when: false
+          retries: 3
+          delay: 2
+          until:
+            - certweaver_rke2_backend_namespace.rc == 0
+            - certweaver_rke2_backend_object.apiVersion == 'v1'
+            - certweaver_rke2_backend_object.kind == 'Namespace'
+            - certweaver_rke2_backend_object.metadata.name == 'kube-system'
+            - >-
+              certweaver_rke2_backend_object.metadata.uid ==
+              (certweaver_rke2_vip_uids.results[0].stdout | from_json).metadata.uid
+          vars:
+            certweaver_rke2_backend_object: "{{ certweaver_rke2_backend_namespace.stdout | from_json }}"
+
+        - name: Report verified API backends from the VIP owner
+          ansible.builtin.debug:
+            msg:
+              observer: "{{ inventory_hostname }}"
+              backend: "{{ item }}"
+              backendEndpoint: "https://{{ hostvars[item].ansible_host }}:6443"
+              tlsVerifiedBackendReady: true
+              backendSystemNamespaceUid: "{{ (certweaver_rke2_vip_uids.results[0].stdout | from_json).metadata.uid }}"
+          loop: "{{ groups['cluster_servers'] }}"
+
+    - name: Report the verified RKE2 VIP observations for this server
+      ansible.builtin.debug:
+        msg:
+          server: "{{ inventory_hostname }}"
+          expectedInterface: "{{ certweaver_node_interface }}"
+          vip: "{{ certweaver_vip }}"
+          vipPrefixLength: "{{ certweaver_vip_prefix_length }}"
+          vipOwnerOnThisServer: "{{ certweaver_rke2_vip_count | int == 1 }}"
+          registrationPort: "{{ certweaver_registration_front_port }}"
+          registrationTcpReachable: true
+          apiEndpoint: "{{ certweaver_rke2_vip_server }}"
+          tlsVerifiedApiReady: true
+          localSystemNamespaceUid: "{{ (certweaver_rke2_vip_uids.results[0].stdout | from_json).metadata.uid }}"
+          vipSystemNamespaceUid: "{{ (certweaver_rke2_vip_uids.results[1].stdout | from_json).metadata.uid }}"
+
+- name: Verify every managed RKE2 proxy is routing with functional HTTPS health checks
+  ansible.builtin.include_tasks: rke2-proxy-pool.yml
+  when:
+    - not ansible_check_mode
+    - certweaver_haproxy_api_readiness is defined
+    - not certweaver_rke2_bootstrap_proxy_observation | default(false)

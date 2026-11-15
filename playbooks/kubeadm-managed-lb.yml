@@ -1,0 +1,64 @@
+---
+# Managed HA endpoint provisioning phase.
+- name: Check every managed load-balancer host before any installation
+  hosts: kubeadm_control_planes
+  become: true
+  gather_facts: true
+  any_errors_fatal: true
+  tasks:
+    - name: Require an authorized complete managed control-plane inventory
+      ansible.builtin.assert:
+        that:
+          - certweaver_kubeadm_lb_authorized | default(false) is sameas true
+          - ansible_play_hosts_all | sort == groups['kubeadm_control_planes'] | sort
+          - groups['kubeadm_bootstrap'] | default([]) | length == 1
+          - certweaver_kubeadm_lb_profile.loadBalancer.type == 'managed'
+          - >-
+            groups['kubeadm_control_planes'] | sort ==
+            (certweaver_kubeadm_lb_profile.nodes | selectattr('role', 'equalto', 'control-plane') |
+             map(attribute='name') | list | sort)
+          - groups['kubeadm_bootstrap'][0] in groups['kubeadm_control_planes']
+        fail_msg: Managed load balancing requires an authorized, complete control-plane inventory.
+
+    - name: Inspect the host without changing it
+      ansible.builtin.include_role:
+        name: kubeadm_lb_preflight
+
+- name: Install managed load balancing serially under the shared transition lock
+  hosts: kubeadm_control_planes
+  become: true
+  gather_facts: true
+  serial: 1
+  any_errors_fatal: true
+  tasks:
+    - name: Explain check-mode limitations
+      ansible.builtin.debug:
+        msg: Check mode does not install or validate running load balancing; readiness is not established.
+      when: ansible_check_mode
+
+    - name: Install the load balancer under the shared lock
+      when: not ansible_check_mode
+      block:
+        - name: Generate a private lock owner token
+          ansible.builtin.set_fact:
+            certweaver_kubeadm_lock_token: >-
+              {{ lookup('ansible.builtin.password', '/dev/null length=64 chars=ascii_lowercase,digits') }}
+          no_log: true
+
+        - name: Acquire the shared bootstrap-host transition lock
+          ansible.builtin.include_role:
+            name: kubeadm_join_lock
+            tasks_from: acquire.yml
+            apply:
+              delegate_to: "{{ groups['kubeadm_bootstrap'][0] }}"
+
+        - name: Recheck and install this host
+          ansible.builtin.include_role:
+            name: kubeadm_lb_install
+      always:
+        - name: Release the shared transition lock when owned
+          ansible.builtin.include_role:
+            name: kubeadm_join_lock
+            tasks_from: release.yml
+            apply:
+              delegate_to: "{{ groups['kubeadm_bootstrap'][0] }}"

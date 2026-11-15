@@ -1,5 +1,5 @@
 ---
-# Validated against the approver-policy v0.26.0 chart value schema.
+# Validated against the approver-policy v0.29.0 chart value schema.
 crds:
   enabled: true
   keep: true

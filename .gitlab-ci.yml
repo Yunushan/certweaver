@@ -121,8 +121,8 @@ package:
     - python scripts/build-package.py --commit "$CI_COMMIT_SHA"
     - python scripts/check-package-reproducibility.py --commit "$CI_COMMIT_SHA"
     - python scripts/check-wheel.py dist/*.whl
-    - git archive --format=tar.gz --prefix=certweaver-${CI_COMMIT_TAG}/ -o dist/certweaver-${CI_COMMIT_TAG}.tar.gz HEAD
-    - git archive --format=zip --prefix=certweaver-${CI_COMMIT_TAG}/ -o dist/certweaver-${CI_COMMIT_TAG}.zip HEAD
+    - TZ=UTC git archive --format=tar.gz --prefix=certweaver-${CI_COMMIT_TAG}/ -o dist/certweaver-${CI_COMMIT_TAG}.tar.gz HEAD
+    - TZ=UTC git archive --format=zip --prefix=certweaver-${CI_COMMIT_TAG}/ -o dist/certweaver-${CI_COMMIT_TAG}.zip HEAD
     - python scripts/qualify-release.py dist --tag "$CI_COMMIT_TAG" --commit "$CI_COMMIT_SHA"
     - python scripts/release-evidence.py dist --tag "$CI_COMMIT_TAG" --commit "$CI_COMMIT_SHA"
   artifacts:
@@ -158,12 +158,20 @@ sign-release:
     - python scripts/build-package.py --commit "$CI_COMMIT_SHA"
     - python scripts/check-package-reproducibility.py --commit "$CI_COMMIT_SHA"
     - python scripts/check-wheel.py dist/*.whl
-    - git archive --format=tar.gz --prefix=certweaver-${CI_COMMIT_TAG}/ -o dist/certweaver-${CI_COMMIT_TAG}.tar.gz HEAD
-    - git archive --format=zip --prefix=certweaver-${CI_COMMIT_TAG}/ -o dist/certweaver-${CI_COMMIT_TAG}.zip HEAD
+    - TZ=UTC git archive --format=tar.gz --prefix=certweaver-${CI_COMMIT_TAG}/ -o dist/certweaver-${CI_COMMIT_TAG}.tar.gz HEAD
+    - TZ=UTC git archive --format=zip --prefix=certweaver-${CI_COMMIT_TAG}/ -o dist/certweaver-${CI_COMMIT_TAG}.zip HEAD
     - python scripts/qualify-release.py dist --tag "$CI_COMMIT_TAG" --commit "$CI_COMMIT_SHA"
     - python scripts/release-evidence.py dist --tag "$CI_COMMIT_TAG" --commit "$CI_COMMIT_SHA"
     - python scripts/install-ci-tool.py cosign
     - python scripts/gitlab-release.py sign --cosign .certweaver/tools/cosign --output .certweaver/gitlab-signing-verification.json
+    - |-
+      if [ -e qualification-originals.tar.age ] || [ -L qualification-originals.tar.age ]; then
+        exit 1
+      fi
+      if [ -n "${CERTWEAVER_EVIDENCE_RECIPIENT:-}" ]; then
+        python scripts/retain-release-originals.py pack dist qualification-originals.tar.age \
+          --tag "$CI_COMMIT_TAG" --commit "$CI_COMMIT_SHA" || exit 1
+      fi
   artifacts:
     access: maintainer
     when: on_success
@@ -173,6 +181,7 @@ sign-release:
       - release-evidence/qualification.json
       - release-evidence/gitlab-provenance.json
       - release-evidence/gitlab-provenance.sigstore.json
+      - qualification-originals.tar.age
 
 verify-release:
   stage: verify

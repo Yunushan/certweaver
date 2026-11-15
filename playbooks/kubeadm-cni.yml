@@ -1,0 +1,78 @@
+---
+# Initial networking phase.
+- name: Apply the approved CNI to the initial kubeadm control plane
+  hosts: kubeadm_bootstrap
+  become: true
+  gather_facts: false
+  strategy: ansible.builtin.linear
+  any_errors_fatal: true
+  tasks:
+    - name: Require the approved initial cluster and CNI selection
+      ansible.builtin.assert:
+        that:
+          - certweaver_kubeadm_orchestration_authorized | default(false) is sameas true
+          - groups['kubeadm_bootstrap'] | length == 1
+          - inventory_hostname == groups['kubeadm_bootstrap'][0]
+          - certweaver_kubeadm_expected_role == 'control-plane'
+          - certweaver_kubeadm_expected_server == 'https://' + certweaver_kubeadm_expected_endpoint
+          - certweaver_kubeadm_cni_type in ['cilium', 'calico', 'custom']
+        fail_msg: CNI installation requires an approved initial cluster and CNI selection.
+
+    - name: Explain that check mode does not apply or establish network readiness
+      ansible.builtin.debug:
+        msg: Check mode does not apply the CNI or establish network readiness.
+      when: ansible_check_mode
+
+    - name: Apply CNI under the shared transition lock
+      when: not ansible_check_mode
+      block:
+        - name: Generate a private lock owner token
+          ansible.builtin.set_fact:
+            certweaver_kubeadm_lock_token: >-
+              {{ lookup('ansible.builtin.password', '/dev/null length=64 chars=ascii_lowercase,digits') }}
+          no_log: true
+
+        - name: Acquire the shared bootstrap-host transition lock
+          ansible.builtin.include_role:
+            name: kubeadm_join_lock
+            tasks_from: acquire.yml
+
+        - name: Verify the initial API and registered bootstrap node
+          ansible.builtin.include_role:
+            name: kubeadm_api_health
+          vars:
+            certweaver_kubeadm_health_node: "{{ inventory_hostname }}"
+            certweaver_kubeadm_health_address: "{{ certweaver_kubeadm_expected_address }}"
+            certweaver_kubeadm_health_phase: registered
+
+        - name: Verify the initial etcd member before CNI application
+          ansible.builtin.include_role:
+            name: kubeadm_etcd_health
+          vars:
+            certweaver_etcd_expected_members: >-
+              {{ {inventory_hostname: 'https://' + certweaver_kubeadm_expected_address + ':2379'} }}
+
+        - name: Apply the approved CNI artifact
+          ansible.builtin.include_role:
+            name: kubeadm_cni
+
+        - name: Verify the bootstrap node becomes Ready
+          ansible.builtin.include_role:
+            name: kubeadm_api_health
+          vars:
+            certweaver_kubeadm_health_node: "{{ inventory_hostname }}"
+            certweaver_kubeadm_health_address: "{{ certweaver_kubeadm_expected_address }}"
+            certweaver_kubeadm_health_phase: ready
+
+        - name: Verify the initial etcd member remains healthy
+          ansible.builtin.include_role:
+            name: kubeadm_etcd_health
+          vars:
+            certweaver_etcd_expected_members: >-
+              {{ {inventory_hostname: 'https://' + certweaver_kubeadm_expected_address + ':2379'} }}
+
+      always:
+        - name: Release the shared transition lock when owned
+          ansible.builtin.include_role:
+            name: kubeadm_join_lock
+            tasks_from: release.yml

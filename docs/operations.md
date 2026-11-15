@@ -274,7 +274,9 @@ first-line BOM and carriage-return bytes. The pinned client silently omits
 overlong env-file entries while exiting successfully; the preflight rejects
 them before staging. The input uses literal kubectl `key=value` entries with
 valid, unique names. Bare keys cannot import environment values. Quotes,
-trailing spaces and inline comments remain part of values. The transport
+trailing spaces and inline comments remain part of values. Use a hostname
+and optional port for `etcd-s3-endpoint`. RKE2's S3 client adds the HTTPS
+scheme itself. The transport
 switches `etcd-s3-insecure` and `etcd-s3-skip-ssl-verify` must be omitted to keep
 secure defaults or use a literal Go false value (`false`, `False`, `FALSE`, `0`,
 `f` or `F`). No shell/dotenv expansion is performed.
@@ -331,7 +333,7 @@ need evidence from the approved staging profile. No worker nodes, scheduler or
 kube-controller-manager participate in this gate.
 
 ```text
-etcd-s3-endpoint=https://object-store.example.internal
+etcd-s3-endpoint=object-store.example.internal
 etcd-s3-access-key=REDACTED
 etcd-s3-secret-key=REDACTED
 etcd-s3-bucket=certweaver-rke2-snapshots
@@ -350,6 +352,17 @@ Fresh-cluster examples leave `addons.monitoring.prometheusRules` false so the
 initial deployment does not depend on a CRD that has not been installed.
 After installing the operator, enable the flag, reconcile the add-ons, and
 verify alert evaluation and delivery before production approval.
+
+The supplied rules use native cert-manager Certificate metrics. The expiry
+warning uses the shorter of 30 days and one third of the certificate's
+validity period, with a one-minute hold. The overdue-renewal alert ignores
+an unset renewal timestamp and fires after it remains overdue for 15 minutes.
+Review these defaults against each approved lifetime, renewal and recovery
+objective. Qualify policy-denied CertificateRequests with an event or audit
+observer that reads the Denied condition. Configure independent monitoring
+for missing scrapes and stale or failed off-host backups. Run staged
+failure injections and verify that the approved receiver receives and
+acknowledges the resulting alerts.
 
 CertWeaver currently installs the certificate control-plane components without
 provisioning an issuer. Keep `addons.issuers.*.enabled` false, review and adapt
@@ -444,6 +457,103 @@ After recovery, verify all three nodes, etcd health, VIP access, issuance,
 trust reconciliation, and new off-host snapshot success. Compare recovered
 data with the expected recovery point and record elapsed recovery time.
 Keep the successful rehearsal artifacts and the incident commander's sign-off.
+
+#### Check the retrieved snapshot and measure the rehearsal
+
+Before the exercise, record the exact off-host object identity, SHA-256,
+size and RKE2 patch version from the trusted backup catalogue. Use the
+assessment scope digest, distinct source and approved isolated replacement
+identities, the approved recovery start definition and RTO/RPO targets, and
+the expected canary identity and digest. Before authorizing the run, add
+`rke2RecoveryManifestSha256=HEX` on its own line in the run plan's
+`expectedOutcome`, replacing `HEX` with the approved manifest SHA-256.
+Record both numeric assessment targets as decimal integer strings.
+Set each `unitAndWindow` to `seconds` or begin it with `seconds;` followed
+by the approved window description. Use the same controlled procedure
+reference as the run for each objective's `measurementRef`.
+The manifest is a unique-key JSON object with these fields.
+
+| Field | Required value |
+| --- | --- |
+| `schema` | `certweaver.rke2-recovery-manifest.v1` |
+| `subjectBindingSha256` | Reviewed assessment scope SHA-256 |
+| `sourceIdentity`, `replacementIdentity` | Frozen assessment deployment profile ID and distinct isolated replacement ID, both lowercase |
+| `snapshot` | `objectIdentity` from the protected backup catalogue, `sha256`, `bytes`, exact RKE2 `version`, and timezone-aware `createdAt` |
+| `recoveryStartDefinition` | Approved event that starts the measurement clock |
+| `rtoSeconds`, `rpoSeconds` | Positive integer thresholds in seconds |
+| `canary` | `id` and `sha256` of the expected canary object using the evaluator's canonical JSON |
+
+The canary is a pre-backup, non-secret application record with exact fields
+`id`, `writtenAt` and `value`. Its timestamp must be the known write time.
+Use a write cadence consistent with the approved RPO. After restoration,
+export the same fields from the recovered application. Keep the trusted
+original and actual recovered output in the controlled evidence store.
+
+Supply `--run-plan`, `--recovery-manifest` and `--recovery-canary` to
+`staging-check` before requesting the run decision and again immediately
+before starting the rehearsal. Pass the original pre-backup canary file to
+`--recovery-canary`. Preflight verifies its approved digest and write time,
+the manifest digest, scope, source profile, pinned RKE2 version and approved
+objectives. It reports the snapshot and canary RPO deadlines. The canary
+deadline limits when the rehearsal can start. If the approved snapshot or
+canary becomes too old, select a new eligible pair and obtain a new exact run
+decision. The review after restoration checks the actual recovered record.
+[Staging run approval procedure](staging-qualification.md#check-an-individual-run-before-starting).
+
+Retrieve the approved backup through the intended recovery path and save
+the integrity receipt before the designated restore operator applies the
+upstream procedure.
+
+```sh
+certweaver rke2-backup-check --manifest /restricted/recovery-manifest.json \
+  --manifest-sha256 "$APPROVED_MANIFEST_SHA256" \
+  --run-plan /restricted/approved-run.json \
+  --snapshot /restricted/retrieved-snapshot > /restricted/integrity.json
+```
+
+Retain the exact receipt and its SHA-256 in the controlled evidence store.
+Use that retained digest for the verification command. The run plan binds
+the receipt to the exact run identity and window. Snapshot verification
+must begin and finish inside that window. A receipt from another run cannot
+be used to assemble DR-08 evidence even if it describes the same snapshot.
+Verify authorization with the staging checker before acting on the plan.
+The command without a run plan can still check backup bytes for a local
+inspection. For launch scoring, use the run-bound receipt and v2 evidence
+envelope. Earlier v1 envelopes can still be replayed for historical assessment.
+
+Record the chronological events in a unique-key JSON object with
+`schema` set to `certweaver.rke2-recovery-timeline.v1`, the approved
+`manifestSha256`, `replacementIdentity` and exact `rke2Version`.
+Record `recoveryStartedAt`, `independentAccessAt`, `replacementReadyAt`,
+`backupRetrievedAt`, `restoreCompletedAt`, `quorumHealthyAt` and
+`consumerAcceptedAt` with timezone offsets. Capture bootstrap access and
+retrieval through the independent recovery path. Use the acceptance time
+of the restored consumer and retain the separate quorum, API/VIP, issuance,
+trust and application observations.
+
+```sh
+certweaver rke2-recovery-review --manifest /restricted/recovery-manifest.json \
+  --manifest-sha256 "$APPROVED_MANIFEST_SHA256" --timeline /restricted/timeline.json \
+  --integrity-receipt /restricted/integrity.json \
+  --integrity-receipt-sha256 "$RETAINED_RECEIPT_SHA256" \
+  --restored-canary /restricted/recovered-canary.json \
+  --run-plan /restricted/approved-run.json \
+  --evidence-output /restricted/recovery-evidence.json
+```
+
+RTO spans the approved start event through consumer acceptance. RPO is
+the age of the recovered canary at the approved start event. The review
+rejects inconsistent time order, a changed canary or a mismatched receipt,
+and returns exit 2 if either recorded target is missed. The output bundle
+contains the exact input records, including the protected object reference
+and the canary value. Retain it in the restricted evidence store and use
+the output's `evidenceSha256` for its DR-08 record. Set `observedAt` to the
+consumer acceptance timestamp. When a run declares the manifest pin, each
+DR-08 criterion for that run must reference a replayable recovery artifact.
+Keep the separate evidence for DR-06 and DR-07. The independent reviewer
+still authenticates the catalogue,
+retrieval path, target isolation, matching server-token custody, timestamps,
+post-restore results, and actual cleanup before accepting DR-06 through DR-08.
 
 ### Credential rotation
 

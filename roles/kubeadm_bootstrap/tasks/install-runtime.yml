@@ -1,0 +1,63 @@
+---
+- name: Allocate a private runtime staging directory
+  ansible.builtin.tempfile:
+    state: directory
+    path: /var/tmp
+    prefix: certweaver-kubeadm-runtime-
+  register: certweaver_kubeadm_runtime_stage
+
+- name: Stage and prepare the reviewed Kubernetes runtime
+  block:
+    - name: Stage the runtime transaction and host-lock helpers
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "{{ certweaver_kubeadm_runtime_stage.path }}/{{ item }}"
+        owner: root
+        group: root
+        mode: '0600'
+      loop: [bootstrap.py, prepare-runtime.py]
+
+    - name: Stage exact runtime binaries
+      ansible.builtin.copy:
+        src: "{{ certweaver_kubeadm_runtime_bundle.directory }}/{{ item }}"
+        dest: "{{ certweaver_kubeadm_runtime_stage.path }}/{{ item }}"
+        owner: root
+        group: root
+        mode: '0700'
+      loop: [containerd, containerd-shim-runc-v2, runc]
+
+    - name: Install and start the pinned runtime under the kubeadm host lock
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - '-E'
+          - '-B'
+          - "{{ certweaver_kubeadm_runtime_stage.path }}/prepare-runtime.py"
+          - install
+          - "{{ certweaver_kubeadm_runtime_stage.path }}"
+          - "{{ certweaver_kubeadm_expected_os }}"
+          - "{{ certweaver_kubeadm_runtime_bundle.architecture }}"
+        stdin: "{{ certweaver_kubeadm_runtime_bundle.pins | to_json }}"
+      register: certweaver_kubeadm_runtime_transaction
+      changed_when: certweaver_kubeadm_runtime_transaction.stdout == 'Kubernetes runtime prepared'
+  always:
+    - name: Remove the private runtime staging directory
+      ansible.builtin.file:
+        path: "{{ certweaver_kubeadm_runtime_stage.path }}"
+        state: absent
+
+- name: Verify the managed Unix socket and required kernel settings
+  ansible.builtin.include_role:
+    name: kubeadm_runtime_preflight
+
+- name: Use the CRI client from the verified native package when provided
+  ansible.builtin.set_fact:
+    certweaver_kubeadm_crictl_path: /usr/bin/crictl
+    certweaver_kubeadm_crictl_sha256: "{{ certweaver_kubeadm_package_report.binarySHA256.crictl }}"
+  when: certweaver_kubeadm_package_report is defined
+
+- name: Check the running service through the approved CRI client
+  ansible.builtin.include_role:
+    name: kubeadm_cri_health
+  vars:
+    certweaver_kubeadm_verify_images: false

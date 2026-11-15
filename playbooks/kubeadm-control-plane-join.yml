@@ -1,0 +1,110 @@
+---
+# Serial control-plane provisioning phase.
+- name: Join kubeadm control planes one at a time with health gates
+  hosts: kubeadm_control_plane_joiners
+  become: true
+  gather_facts: true
+  strategy: ansible.builtin.linear
+  order: inventory
+  serial: 1
+  any_errors_fatal: true
+  tasks:
+    - name: Require approved join orchestration and one bootstrap observer
+      ansible.builtin.assert:
+        that:
+          - certweaver_kubeadm_orchestration_authorized | default(false) is sameas true
+          - groups['kubeadm_bootstrap'] | default([]) | length == 1
+          - certweaver_kubeadm_expected_role == 'control-plane'
+          - certweaver_etcd_expected_members_before is mapping
+          - certweaver_etcd_expected_members_after is mapping
+          - groups['kubeadm_bootstrap'][0] in certweaver_etcd_expected_members_before
+          - inventory_hostname not in certweaver_etcd_expected_members_before
+          - >-
+            certweaver_etcd_expected_members_after ==
+            (certweaver_etcd_expected_members_before |
+             combine({inventory_hostname: 'https://' + certweaver_kubeadm_expected_address + ':2379'}))
+          - certweaver_kubeadm_expected_server == 'https://' + certweaver_kubeadm_expected_endpoint
+        fail_msg: Control-plane join requires an approved, internally consistent transition.
+
+    - name: Check each existing etcd member belongs to the approved inventory
+      ansible.builtin.assert:
+        that:
+          - item in groups['kubeadm_control_planes']
+          - >-
+            certweaver_etcd_expected_members_before[item] ==
+            'https://' + hostvars[item].certweaver_kubeadm_expected_address + ':2379'
+        fail_msg: Existing etcd members must match approved control-plane identities and addresses.
+      loop: "{{ certweaver_etcd_expected_members_before.keys() | list }}"
+
+    - name: Explain that check mode does not establish cluster health
+      ansible.builtin.debug:
+        msg: Check mode does not run health probes or join nodes; readiness is not established.
+      when: ansible_check_mode
+
+    - name: Require health before and after this join under the shared lock
+      when: not ansible_check_mode
+      block:
+        - name: Generate a private lock owner token
+          ansible.builtin.set_fact:
+            certweaver_kubeadm_lock_token: >-
+              {{ lookup('ansible.builtin.password', '/dev/null length=64 chars=ascii_lowercase,digits') }}
+          no_log: true
+
+        - name: Acquire the shared bootstrap-host transition lock
+          ansible.builtin.include_role:
+            name: kubeadm_join_lock
+            tasks_from: acquire.yml
+            apply:
+              delegate_to: "{{ groups['kubeadm_bootstrap'][0] }}"
+
+        - name: Verify every existing control-plane node is Ready before joining
+          ansible.builtin.include_role:
+            name: kubeadm_api_health
+            apply:
+              delegate_to: "{{ groups['kubeadm_bootstrap'][0] }}"
+          loop: "{{ certweaver_etcd_expected_members_before.keys() | list }}"
+          loop_control:
+            loop_var: certweaver_existing_control_plane
+          vars:
+            certweaver_kubeadm_health_node: "{{ certweaver_existing_control_plane }}"
+            certweaver_kubeadm_health_address: >-
+              {{ hostvars[certweaver_existing_control_plane].certweaver_kubeadm_expected_address }}
+            certweaver_kubeadm_health_phase: ready
+
+        - name: Verify existing etcd health before joining
+          ansible.builtin.include_role:
+            name: kubeadm_etcd_health
+            apply:
+              delegate_to: "{{ groups['kubeadm_bootstrap'][0] }}"
+          vars:
+            certweaver_etcd_expected_members: "{{ certweaver_etcd_expected_members_before }}"
+
+        - name: Join the approved control-plane node
+          ansible.builtin.include_role:
+            name: kubeadm_join
+
+        - name: Verify the joined control-plane node becomes Ready on the intended API
+          ansible.builtin.include_role:
+            name: kubeadm_api_health
+            apply:
+              delegate_to: "{{ groups['kubeadm_bootstrap'][0] }}"
+          vars:
+            certweaver_kubeadm_health_node: "{{ inventory_hostname }}"
+            certweaver_kubeadm_health_address: "{{ certweaver_kubeadm_expected_address }}"
+            certweaver_kubeadm_health_phase: ready
+
+        - name: Verify expanded etcd membership before continuing
+          ansible.builtin.include_role:
+            name: kubeadm_etcd_health
+            apply:
+              delegate_to: "{{ groups['kubeadm_bootstrap'][0] }}"
+          vars:
+            certweaver_etcd_expected_members: "{{ certweaver_etcd_expected_members_after }}"
+
+      always:
+        - name: Release the shared transition lock when owned
+          ansible.builtin.include_role:
+            name: kubeadm_join_lock
+            tasks_from: release.yml
+            apply:
+              delegate_to: "{{ groups['kubeadm_bootstrap'][0] }}"

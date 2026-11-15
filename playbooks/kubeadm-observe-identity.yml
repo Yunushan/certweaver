@@ -1,0 +1,46 @@
+---
+# Internal prototype: writes an unapproved candidate; it never authorizes joins.
+- name: Observe initial kubeadm cluster identity
+  hosts: kubeadm_bootstrap
+  become: true
+  gather_facts: false
+  strategy: ansible.builtin.linear
+  any_errors_fatal: true
+  tasks:
+    - name: Require one approved bootstrap observer
+      ansible.builtin.assert:
+        that:
+          - groups['kubeadm_bootstrap'] | length == 1
+          - inventory_hostname == groups['kubeadm_bootstrap'][0]
+          - certweaver_kubeadm_expected_role == 'control-plane'
+          - certweaver_kubeadm_identity_observation_authorized | default(false) is sameas true
+        fail_msg: Identity observation requires an explicitly approved bootstrap node.
+
+    - name: Explain check mode does not observe or approve identity
+      ansible.builtin.debug:
+        msg: Check mode does not observe or approve cluster identity.
+      when: ansible_check_mode
+
+    - name: Observe under the shared transition lock
+      when: not ansible_check_mode
+      block:
+        - name: Generate a private lock owner token
+          ansible.builtin.set_fact:
+            certweaver_kubeadm_lock_token: >-
+              {{ lookup('ansible.builtin.password', '/dev/null length=64 chars=ascii_lowercase,digits') }}
+          no_log: true
+
+        - name: Acquire the shared bootstrap-host transition lock
+          ansible.builtin.include_role:
+            name: kubeadm_join_lock
+            tasks_from: acquire.yml
+
+        - name: Record an unapproved identity candidate
+          ansible.builtin.include_role:
+            name: kubeadm_identity
+
+      always:
+        - name: Release the shared transition lock when owned
+          ansible.builtin.include_role:
+            name: kubeadm_join_lock
+            tasks_from: release.yml

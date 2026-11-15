@@ -1,0 +1,104 @@
+---
+- name: Check the approved HA API endpoint from every member before bootstrap
+  hosts: kubeadm_nodes
+  become: false
+  gather_facts: false
+  strategy: ansible.builtin.linear
+  any_errors_fatal: true
+  tasks:
+    - name: Require the exact approved endpoint and unrestricted fleet selection
+      ansible.builtin.assert:
+        that:
+          - ansible_check_mode or certweaver_kubeadm_endpoint_authorized | default(false) is sameas true
+          - ansible_play_hosts_all | sort == groups['kubeadm_nodes'] | sort
+          - certweaver_kubeadm_endpoint_type in ['external', 'managed']
+          - certweaver_kubeadm_endpoint_host is match('^[a-z0-9][a-z0-9.-]*$')
+          - certweaver_kubeadm_endpoint_port is integer
+          - certweaver_kubeadm_endpoint_port >= 1
+          - certweaver_kubeadm_endpoint_port <= 65535
+          - >-
+            certweaver_kubeadm_endpoint_node_addresses | sort ==
+            (groups['kubeadm_nodes'] | map('extract', hostvars, 'certweaver_kubeadm_expected_address') | list | sort)
+          - >-
+            certweaver_kubeadm_expected_endpoint ==
+            certweaver_kubeadm_endpoint_host + ':' + (certweaver_kubeadm_endpoint_port | string)
+        fail_msg: The HA endpoint check requires the exact approved endpoint and complete fleet.
+
+    - name: Probe each resolved IPv4 endpoint address without sending application data
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - |
+            import errno, ipaddress, json, socket, sys
+            targets = {row[4] for row in socket.getaddrinfo(
+                sys.argv[1], int(sys.argv[2]), socket.AF_INET, socket.SOCK_STREAM
+            )}
+            if not 1 <= len(targets) <= 8:
+                sys.exit("Expected one to eight IPv4 API endpoint addresses")
+            node_ips = set(json.loads(sys.argv[4]))
+            pod, service = map(ipaddress.IPv4Network, sys.argv[5:7])
+            for host, _ in targets:
+                ip = ipaddress.IPv4Address(host)
+                if (host in node_ips or ip in pod or ip in service or ip.is_loopback or
+                        ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved):
+                    sys.exit("API endpoint resolves to an unusable or overlapping IPv4 address")
+            allowed = {0} if sys.argv[3] == "managed" else {0, errno.ECONNREFUSED}
+            for address in sorted(targets):
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
+                    connection.settimeout(3)
+                    if connection.connect_ex(address) not in allowed:
+                        sys.exit("API endpoint failed its TCP reachability check")
+          - "{{ certweaver_kubeadm_endpoint_host }}"
+          - "{{ certweaver_kubeadm_endpoint_port }}"
+          - "{{ certweaver_kubeadm_endpoint_type }}"
+          - "{{ certweaver_kubeadm_endpoint_node_addresses | to_json }}"
+          - "{{ certweaver_kubeadm_pod_cidr }}"
+          - "{{ certweaver_kubeadm_service_cidr }}"
+      register: certweaver_kubeadm_endpoint_probe
+      retries: 5
+      delay: 3
+      until: certweaver_kubeadm_endpoint_probe.rc == 0
+      changed_when: false
+      check_mode: false
+
+    - name: Check managed VIP placement on each inventory node
+      when: certweaver_kubeadm_endpoint_type == 'managed'
+      block:
+        - name: Read actual IPv4 interface addresses
+          ansible.builtin.command:
+            argv: [ip, -j, -4, address, show]
+          register: certweaver_kubeadm_vip_addresses
+          changed_when: false
+          check_mode: false
+
+        - name: Count VIP assignments and assignments on the approved interface
+          ansible.builtin.set_fact:
+            certweaver_kubeadm_vip_count: >-
+              {{ certweaver_kubeadm_vip_interfaces | map(attribute='addr_info') | flatten |
+                 selectattr('local', 'equalto', certweaver_kubeadm_endpoint_host) | list | length }}
+            certweaver_kubeadm_vip_approved_count: >-
+              {{ certweaver_kubeadm_vip_interfaces |
+                 selectattr('ifname', 'equalto', certweaver_kubeadm_lb_interface | default('')) |
+                 map(attribute='addr_info') | flatten |
+                 selectattr('local', 'equalto', certweaver_kubeadm_endpoint_host) |
+                 selectattr('prefixlen', 'equalto', certweaver_kubeadm_lb_profile.loadBalancer.vipPrefix) |
+                 list | length }}
+          vars:
+            certweaver_kubeadm_vip_interfaces: >-
+              {{ certweaver_kubeadm_vip_addresses.stdout | from_json | selectattr('addr_info', 'defined') | list }}
+
+        - name: Require any local VIP assignment to be on the approved control-plane interface
+          ansible.builtin.assert:
+            that:
+              - certweaver_kubeadm_vip_count | int == certweaver_kubeadm_vip_approved_count | int
+            fail_msg: The managed VIP is assigned to an unapproved interface, node or prefix.
+
+        - name: Require one and only one VIP assignment across the approved fleet
+          ansible.builtin.assert:
+            that:
+              - >-
+                groups['kubeadm_nodes'] | map('extract', hostvars, 'certweaver_kubeadm_vip_count') |
+                map('int') | sum == 1
+            fail_msg: The managed VIP must have exactly one owner in the approved fleet.
+          run_once: true

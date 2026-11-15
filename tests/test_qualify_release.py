@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import runpy
 import subprocess
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,13 @@ def fixture_pipeline(tmp_path, monkeypatch, failure=None):
     ]:
         (directory / name).write_bytes(b"artifact fixture, not a release")
     stages = []
+    wheel = "certweaver-0.1.0-py3-none-any.whl"
+    wheel_digest = sha256((directory / wheel).read_bytes()).hexdigest()
+    dependency_digest = "d" * 64
+    runtime_lock = tmp_path / "runtime.lock"
+    runtime_lock.write_text(
+        f"fixture-dep==1.2.3 --hash=sha256:{dependency_digest}\n", encoding="utf-8",
+    )
 
     def step(name):
         stages.append(name)
@@ -59,7 +67,13 @@ def fixture_pipeline(tmp_path, monkeypatch, failure=None):
     for part in ("package-build", "package-reproduction"):
         path = tmp_path / f".certweaver/{part}/receipt.json"
         path.parent.mkdir(parents=True)
-        path.write_text('{"fixture": true}', encoding="utf-8")
+        path.write_text(json.dumps({
+            "interpreter": {
+                "implementation": "CPython", "version": "3.11.18",
+                "machine": "x86_64", "system": "Linux",
+            },
+            "artifacts": {wheel: wheel_digest},
+        }), encoding="utf-8")
 
     helpers = {
         "check-release": {
@@ -73,30 +87,67 @@ def fixture_pipeline(tmp_path, monkeypatch, failure=None):
         "release-evidence": {"export_evidence": evidence},
         "check-package-reproducibility": {"qualified_build": reproduction},
         "install-python-deps": {
-            "candidate_requirements": lambda root, wheel, destination: destination
+            "candidate_requirements": lambda root, wheel, destination, **kwargs: destination,
+            "lock_file": lambda *_: runtime_lock,
         },
     }
     monkeypatch.setitem(qualifier["qualify_release"].__globals__, "helpers", lambda _: helpers)
 
     def run(command, **kwargs):
-        if "pip" in command:
+        if "pip" in command and "download" in command:
+            name = "runtime-download"
+            assert "--require-hashes" in command and "--only-binary=:all:" in command
+            assert "--index-url" in command and "--dest" in command
+        elif "pip" in command:
             name = "runtime-install"
             assert "--require-hashes" in command and "--only-binary=:all:" in command
             assert "-I" in command and "--no-compile" in command
+            assert "--no-index" in command and "--find-links" in command
+            assert "--index-url" not in command
             runtime = Path(command[command.index("--target") + 1])
             runtime.mkdir()
-            for package, version in [("certweaver", "0.1.0"), ("fixture-dep", "1.2.3")]:
+            installed = [("certweaver", "0.1.0"), ("fixture-dep", "1.2.3")]
+            if failure == "missing-locked-dependency":
+                installed.pop()
+            for package, version in installed:
                 metadata = runtime / f"{package}-{version}.dist-info"
                 metadata.mkdir()
                 (metadata / "METADATA").write_text(
                     f"Name: {package}\nVersion: {version}\n", encoding="utf-8"
                 )
+            install_rows = [{
+                "metadata": {"name": package, "version": version},
+                "download_info": {
+                    "url": (tmp_path / filename).as_uri(),
+                    "archive_info": {"hashes": {"sha256": digest}},
+                },
+                "is_direct": False, "is_yanked": False,
+            } for (package, version), (filename, digest) in zip(installed, [
+                (wheel, "b" * 64 if failure == "wrong-candidate-wheel" else wheel_digest),
+                ("fixture_dep-1.2.3-py3-none-any.whl", dependency_digest),
+            ][:len(installed)], strict=True)]
+            if failure == "report-missing-installed-dependency":
+                install_rows.pop()
+            report = Path(command[command.index("--report") + 1])
+            report.write_text(json.dumps({
+                "version": "1", "install": install_rows,
+                "environment": {
+                    "implementation_name": "cpython", "platform_python_implementation": "CPython",
+                    "platform_machine": "x86_64", "platform_system": "Linux",
+                    "python_version": "3.11", "python_full_version": "3.11.18",
+                },
+            }), encoding="utf-8")
         elif Path(command[0]).name == "syft":
             name = "runtime-sbom"
             Path(command[-1].split("=", 1)[1]).write_text(
                 json.dumps(
                     {
                         "bomFormat": "CycloneDX",
+                        "specVersion": "1.6",
+                        "metadata": {"component": {
+                            "bom-ref": "synthetic-directory",
+                            "type": "file", "name": "certweaver-runtime", "version": "0.1.0",
+                        }},
                         "components": [
                             {
                                 "name": package,
@@ -169,6 +220,7 @@ def test_shared_qualification_requires_all_stages_and_writes_exact_checksums(tmp
         "reproduction",
         "install-trivy",
         "install-syft",
+        "runtime-download",
         "runtime-install",
         "runtime-sbom",
         "scanner-qualification",
@@ -185,6 +237,42 @@ def test_shared_qualification_requires_all_stages_and_writes_exact_checksums(tmp
     )
 
 
+def test_sbom_normalization_preserves_catalogued_components_and_dependency_edges(tmp_path):
+    component = {
+        "bom-ref": "fixed-file", "type": "file", "name": "/runtime/config",
+        "hashes": [{"alg": "SHA-256", "content": "a" * 64}],
+    }
+    results = []
+    for identity in ("build-one", "build-two"):
+        source = tmp_path / f"{identity}.json"
+        document = {
+            "bomFormat": "CycloneDX", "specVersion": "1.6",
+            "serialNumber": identity,
+            "metadata": {
+                "timestamp": identity,
+                "component": {"type": "file", "bom-ref": identity, "name": "certweaver-runtime",
+                              "version": "0.1.0"},
+            },
+            "components": [component],
+            "dependencies": [
+                {"ref": identity, "dependsOn": ["fixed-file"]},
+                {"ref": "fixed-file", "provides": [identity]},
+            ],
+        }
+        source.write_text(json.dumps(document))
+        normalized = tmp_path / f"{identity}.cdx"
+        qualifier["normalize_runtime_sbom"](source, normalized, "0.1.0")
+        assert json.loads(source.read_bytes()) == document
+        results.append(normalized.read_bytes())
+    assert results[0] == results[1]
+    normalized = json.loads(results[0])
+    assert normalized["components"] == [component]
+    assert normalized["dependencies"] == [
+        {"ref": "certweaver-runtime", "dependsOn": ["fixed-file"]},
+        {"ref": "fixed-file", "provides": ["certweaver-runtime"]},
+    ]
+
+
 @pytest.mark.parametrize(
     "failure",
     [
@@ -192,6 +280,7 @@ def test_shared_qualification_requires_all_stages_and_writes_exact_checksums(tmp
         "reproduction",
         "install-trivy",
         "install-syft",
+        "runtime-download",
         "runtime-install",
         "runtime-sbom",
         "scanner-qualification",
@@ -216,6 +305,20 @@ def test_stale_or_extra_candidate_files_are_rejected_before_installation(tmp_pat
     with pytest.raises(ValueError, match="four fresh"):
         qualifier["qualify_release"](directory, tag="v0.1.0", commit="a" * 40, root=tmp_path)
     assert stages == ["checkout"]
+
+
+@pytest.mark.parametrize(("failure", "message"), [
+    ("missing-locked-dependency", "applicable runtime lock"),
+    ("wrong-candidate-wheel", "unapproved wheel source"),
+    ("report-missing-installed-dependency", "expected runtime"),
+])
+def test_invalid_install_cannot_start_scanning_or_qualify(tmp_path, monkeypatch, failure, message):
+    directory, stages = fixture_pipeline(tmp_path, monkeypatch, failure)
+    with pytest.raises(ValueError, match=message):
+        qualifier["qualify_release"](directory, tag="v0.1.0", commit="a" * 40, root=tmp_path)
+    assert stages[-1] == "runtime-install"
+    assert not (directory / "SHA256SUMS").exists()
+    assert not (tmp_path / "release-evidence/qualification.json").exists()
 
 
 @pytest.mark.parametrize(

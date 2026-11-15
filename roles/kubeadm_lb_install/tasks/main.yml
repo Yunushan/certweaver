@@ -1,0 +1,88 @@
+---
+# Initial creation only; existing dedicated service state is never adopted or reset.
+- name: Recheck load-balancer prerequisites immediately before changes
+  ansible.builtin.include_role:
+    name: kubeadm_lb_preflight
+
+- name: Create the CertWeaver configuration parent when absent
+  ansible.builtin.file:
+    path: /etc/certweaver
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  when: not certweaver_kubeadm_lb_parent.stat.exists
+
+- name: Create the dedicated load-balancer configuration directory
+  ansible.builtin.file:
+    path: /etc/certweaver/kubeadm-lb
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Install validated HAProxy configuration
+  ansible.builtin.copy:
+    content: "{{ certweaver_kubeadm_lb_rendered.haproxy }}"
+    dest: /etc/certweaver/kubeadm-lb/haproxy.cfg
+    owner: root
+    group: root
+    mode: '0644'
+    validate: /usr/sbin/haproxy -c -f %s
+
+- name: Validate and install the Keepalived configuration
+  block:
+    - name: Create a temporary strict Keepalived validator
+      ansible.builtin.tempfile:
+        state: file
+        path: /run
+        prefix: certweaver-keepalived-validator-
+      register: certweaver_kubeadm_lb_validator
+
+    - name: Stage the strict Keepalived validator
+      ansible.builtin.copy:
+        src: validate-keepalived.py
+        dest: "{{ certweaver_kubeadm_lb_validator.path }}"
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Install validated Keepalived configuration
+      ansible.builtin.copy:
+        content: "{{ certweaver_kubeadm_lb_rendered.keepalived }}"
+        dest: /etc/certweaver/kubeadm-lb/keepalived.conf
+        owner: root
+        group: root
+        mode: '0644'
+        validate: "/usr/bin/python3 {{ certweaver_kubeadm_lb_validator.path }} %s"
+  always:
+    - name: Remove the temporary Keepalived validator
+      ansible.builtin.file:
+        path: "{{ certweaver_kubeadm_lb_validator.path }}"
+        state: absent
+      when: certweaver_kubeadm_lb_validator.path is defined
+
+- name: Install dedicated load-balancer service units
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: '0644'
+  loop: [certweaver-kubeadm-haproxy.service, certweaver-kubeadm-keepalived.service]
+
+- name: Reload service definitions
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: Start the dedicated HAProxy service
+  ansible.builtin.systemd_service:
+    name: certweaver-kubeadm-haproxy.service
+    enabled: true
+    state: started
+
+- name: Start the dedicated Keepalived service
+  ansible.builtin.systemd_service:
+    name: certweaver-kubeadm-keepalived.service
+    enabled: true
+    state: started

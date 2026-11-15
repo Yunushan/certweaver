@@ -4,8 +4,8 @@ The default managed-firewall profile uses least-scope rich rules rather than ope
 
 | Flow | Default port(s) | Allowed source |
 |---|---:|---|
-| Kubernetes API VIP | TCP 8443 | `platform.network.managementCidrs` |
-| RKE2/K3s registration VIP | TCP 9346 | `platform.network.managementCidrs` |
+| Kubernetes API VIP | TCP 8443 | `platform.network.managementCidrs` and RKE2 server addresses on a managed co-located VIP |
+| RKE2/K3s registration VIP | TCP 9346 | `platform.network.managementCidrs` and cluster server addresses on a managed co-located VIP |
 | HTTP/HTTPS ingress VIP | TCP 80/443 | `platform.network.ingressCidrs` |
 | Embedded etcd peer/client | TCP 2379-2380 | Cluster server node addresses only |
 | Kubernetes API backend | TCP 6443 | Cluster server node addresses only |

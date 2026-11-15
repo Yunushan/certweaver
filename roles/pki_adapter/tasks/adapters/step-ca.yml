@@ -17,6 +17,40 @@
     - name: Ensure Helm exists
       ansible.builtin.include_tasks: ../_ensure_helm.yml
 
+    - name: Read the selected Step CA chart mode
+      ansible.builtin.set_fact:
+        certweaver_step_ca_existing_ca: "{{ certweaver_adapter_options.get('step-ca', {}).get('existingCA', false) }}"
+        certweaver_step_ca_image_repository: >-
+          {{ certweaver_adapter_options.get('step-ca', {}).get(
+             'imageRepository', 'cr.smallstep.com/smallstep/step-ca') }}
+
+    - name: Validate the existing-CA selector and image digest
+      ansible.builtin.assert:
+        that:
+          - certweaver_step_ca_existing_ca is boolean
+          - >-
+            not certweaver_step_ca_existing_ca or
+            certweaver_adapter_versions.get('step_ca_image', '') is match('^sha256:[a-f0-9]{64}$')
+          - >-
+            not certweaver_step_ca_existing_ca or
+            (certweaver_step_ca_image_repository is string and certweaver_step_ca_image_repository is match(
+              '^(?:[a-z0-9]+(?:[.-][a-z0-9]+)*\.[a-z0-9]+(?::[0-9]{1,5})?'
+              ~ '|[a-z0-9]+(?:[.-][a-z0-9]+)*:[0-9]{1,5})(?:/[a-z0-9][a-z0-9._-]*)+\Z'))
+        fail_msg: Existing-CA mode requires a boolean selector, qualified registry repository and pinned image digest.
+
+    - name: Select existing-CA chart overrides
+      ansible.builtin.set_fact:
+        certweaver_step_ca_chart_overrides: >-
+          {{ {'bootstrap': {'enabled': false, 'configmaps': false, 'secrets': false},
+              'inject': {'enabled': false}, 'existingSecrets': {'enabled': true},
+              'image': {'repository': certweaver_step_ca_image_repository,
+                        'tag': ('0.30.2@' if certweaver_step_ca_image_repository ==
+                                'cr.smallstep.com/smallstep/step-ca' else 'pinned@') ~
+                               certweaver_adapter_versions.step_ca_image},
+              'extraContainers': [], 'extraInitContainers': [],
+              'autocert': {'enabled': false}, 'ingress': {'enabled': false}, 'replicaCount': 1}
+             if certweaver_step_ca_existing_ca else {} }}
+
     - name: Acquire verified step-certificates chart
       ansible.builtin.include_role:
         name: verified_chart
@@ -27,6 +61,8 @@
         certweaver_chart_repository: "https://smallstep.github.io/helm-charts"
         certweaver_chart_version: "{{ certweaver_adapter_versions.step_ca_chart }}"
         certweaver_chart_checksum: "{{ certweaver_adapter_checksums.get('step_ca_chart', '') }}"
+        certweaver_chart_prepare_step_ca_existing: "{{ certweaver_step_ca_existing_ca }}"
+        certweaver_chart_step_ca_values: "{{ certweaver_step_ca_chart_overrides }}"
 
     - name: Install step-certificates chart
       ansible.builtin.command:
@@ -41,9 +77,13 @@
           - --create-namespace
           - --values
           - "{{ certweaver_adapter_options.get('step-ca', {}).get('valuesFile', '/etc/certweaver/step-ca-values.yaml') }}"
+          - "--no-hooks={{ certweaver_step_ca_existing_ca | ternary('true', 'false') }}"
+          - --values
+          - "{{ certweaver_step_ca_existing_values if certweaver_step_ca_existing_ca else '/dev/null' }}"
           - --wait
           - --timeout
           - 15m
+        expand_argument_vars: false
       environment:
         KUBECONFIG: "{{ certweaver_kubeconfig_path | default('/root/.kube/config') }}"
       register: certweaver_step_ca_helm

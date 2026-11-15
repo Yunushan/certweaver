@@ -1,0 +1,22 @@
+---
+- name: Recheck the approved kubeadm cluster and fleet after provisioning
+  hosts: kubeadm_bootstrap
+  become: true
+  gather_facts: false
+  strategy: ansible.builtin.linear
+  any_errors_fatal: true
+  tasks:
+    - name: Check the complete approved fleet inputs
+      ansible.builtin.import_role:
+        name: kubeadm_api_health
+        tasks_from: require-fleet.yml
+
+    - name: Verify node and etcd fleet health
+      ansible.builtin.import_role:
+        name: kubeadm_api_health
+        tasks_from: verify-fleet.yml
+
+    - name: Verify current system network rollouts on the approved nodes
+      ansible.builtin.import_role:
+        name: kubeadm_api_health
+        tasks_from: verify-network.yml

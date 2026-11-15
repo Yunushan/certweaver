@@ -62,6 +62,67 @@ def test_baseline_translates_actual_deployment_overrides_and_private_values_path
     assert not {"--wait", "--timeout", "--create-namespace"} & set(args)
 
 
+@pytest.mark.parametrize("ha", [True, False])
+def test_addon_replica_and_disruption_settings_follow_explicit_topology(ha):
+    root = project_root()
+    config = load_config(root / "examples/configs/existing-kubernetes.yml")
+    config["spec"]["addons"]["certManager"]["highAvailability"] = ha
+    config["spec"]["addons"]["approverPolicy"]["highAvailability"] = ha
+    config["spec"]["addons"]["trustManager"]["highAvailability"] = ha
+    config["spec"]["addons"]["traefik"]["highAvailability"] = ha
+    variables = inventory_from_config(config)["all"]["vars"]
+    variables["certweaver_chart_archive_path"] = "/private/verified.tgz"
+    tasks = yaml.safe_load((root / "roles/cluster_addons/tasks/main.yml").read_text())
+    cert_task = next(t for t in tasks if t["name"] == "Install cert-manager")
+    traefik_task = next(
+        t for t in tasks if t["name"] == "Install Traefik without independent ACME resolver"
+    )
+    cert_args = tools["template_arguments"](cert_task, variables, root)
+    traefik_args = tools["template_arguments"](traefik_task, variables, root)
+    assert f"replicaCount={2 if ha else 1}" in cert_args
+    assert f"webhook.replicaCount={3 if ha else 1}" in cert_args
+    assert f"cainjector.replicaCount={2 if ha else 1}" in cert_args
+    for prefix in ("", "webhook.", "cainjector."):
+        assert f"{prefix}podDisruptionBudget.enabled={str(ha).lower()}" in cert_args
+    assert f"deployment.replicas={3 if ha else 1}" in traefik_args
+    assert f"podDisruptionBudget.enabled={str(ha).lower()}" in traefik_args
+    for name in ("Install approver-policy", "Install trust-manager"):
+        task = next(t for t in tasks if t["name"] == name)
+        args = tools["template_arguments"](task, variables, root)
+        assert f"replicaCount={2 if ha else 1}" in args
+        assert f"podDisruptionBudget.enabled={str(ha).lower()}" in args
+        if name == "Install approver-policy":
+            digest_index = args.index("--set-string") + 1
+            assert args[digest_index] == (
+                f"image.digest={config['spec']['versions']['approverPolicyImageDigest']}"
+            )
+
+
+@pytest.mark.parametrize("kind", ["certManager", "approverPolicy", "trustManager", "traefik"])
+def test_single_node_render_guard_requires_one_replica_and_no_disruption_budget(kind):
+    names = (
+        ["cert-manager", "cert-manager-webhook", "cert-manager-cainjector"]
+        if kind == "certManager"
+        else ["cert-manager-approver-policy"]
+        if kind == "approverPolicy"
+        else ["trust-manager"]
+        if kind == "trustManager"
+        else ["traefik"]
+    )
+    docs = [
+        {"kind": "Deployment", "metadata": {"name": name}, "spec": {"replicas": 1}}
+        for name in names
+    ]
+    tools["inspect_single_node_addons"](kind, docs)
+    docs[0]["spec"]["replicas"] = 2
+    with pytest.raises(ValueError, match="one replica"):
+        tools["inspect_single_node_addons"](kind, docs)
+    docs[0]["spec"]["replicas"] = 1
+    docs.append({"kind": "PodDisruptionBudget", "metadata": {"name": "unexpected"}})
+    with pytest.raises(ValueError, match="disruption budgets"):
+        tools["inspect_single_node_addons"](kind, docs)
+
+
 @pytest.mark.parametrize("flag", ["--disable-openapi-validation", "--skip-schema-validation"])
 def test_unhandled_deployment_flags_cannot_silently_escape_the_offline_gate(flag):
     task = {

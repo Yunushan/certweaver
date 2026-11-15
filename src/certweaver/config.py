@@ -26,6 +26,10 @@ VALID_MODES = {
     "raw",
     "windows",
 }
+STEP_CA_IMAGE_REPOSITORY = re.compile(
+    r"(?:[a-z0-9]+(?:[.-][a-z0-9]+)*\.[a-z0-9]+(?::[0-9]{1,5})?"
+    r"|[a-z0-9]+(?:[.-][a-z0-9]+)*:[0-9]{1,5})(?:/[a-z0-9][a-z0-9._-]*)+"
+)
 
 
 def _installation_acquisition_issues(data: dict[str, Any]) -> list[str]:
@@ -94,6 +98,22 @@ def _get(data: dict[str, Any], dotted: str, default: Any = None) -> Any:
     return current
 
 
+def required_deployment_secret_files(config: dict) -> dict[str, Path | None]:
+    """Find the controller files required by the selected deployment mode."""
+    mode = _get(config, "spec.mode")
+    if mode not in {"rke2-ha", "k3s-ha"}:
+        return {}
+    source = Path(config.get("__source_path__", ".")).parent
+    values = {"RKE2/K3s token": _get(config, "spec.secrets.rke2TokenFile")}
+    if _get(config, "spec.platform.loadBalancer.enabled", True):
+        values["Keepalived authentication"] = _get(config, "spec.secrets.keepalivedAuthFile")
+    if mode == "rke2-ha" and _get(config, "spec.rke2.etcdSnapshots.s3.enabled", False):
+        values["etcd S3 configuration"] = _get(
+            config, "spec.rke2.etcdSnapshots.s3.configSecretFile",
+        )
+    return {name: source / value if value else None for name, value in values.items()}
+
+
 def _validate_cidr_list(values: list[str], label: str, result: ValidationResult) -> None:
     for value in values:
         try:
@@ -107,6 +127,21 @@ def _is_any_network(value: str) -> bool:
         return ipaddress.ip_network(value, strict=False).prefixlen == 0
     except ValueError:
         return False
+
+
+def _usable_ha_address(value: str) -> ipaddress.IPv4Address:
+    address = ipaddress.IPv4Address(value)
+    if (
+        address.is_loopback or address.is_link_local or address.is_multicast
+        or address.is_unspecified or address.is_reserved
+        or address in ipaddress.IPv4Network("0.0.0.0/8")
+    ):
+        raise ValueError("HA requires unicast IPv4")
+    return address
+
+
+def keepalived_priority(node: dict, index: int) -> int:
+    return node.get("keepalivedPriority", 150 - index * 10)
 
 
 def _is_sha256(value: Any) -> bool:
@@ -183,6 +218,31 @@ def _chart_acquisition_issues(data: dict[str, Any]) -> list[str]:
         adapter_charts.extend(["spire_crds_chart", "spire_chart"])
     versions = _get(data, "spec.adapters.versions", {})
     checksums = _get(data, "spec.adapters.checksums", {})
+    step_existing = options.get("step-ca", {}).get("existingCA", False)
+    if "step-ca" in enabled and not isinstance(step_existing, bool):
+        issues.append("step-ca existingCA must be a boolean")
+    elif "step-ca" in enabled and step_existing:
+        if "step_ca_chart" not in adapter_charts:
+            issues.append("step-ca existingCA is supported only with Kubernetes installation")
+        if (
+            versions.get("step_ca_chart") != "1.30.1"
+            or str(checksums.get("step_ca_chart", "")).lower()
+            != "sha256:1a211cfa59eab3bea4712a7b344e8c8e8714ee784655b6ba36d9689870044c03"
+        ):
+            issues.append("step-ca existingCA requires the reviewed Smallstep 1.30.1 archive")
+        if not re.fullmatch(r"sha256:[a-f0-9]{64}", str(versions.get("step_ca_image", ""))):
+            issues.append(
+                "step-ca existingCA requires a pinned spec.adapters.versions.step_ca_image"
+            )
+        repository = options["step-ca"].get("imageRepository")
+        if "imageRepository" in options["step-ca"] and (
+            not isinstance(repository, str)
+            or not STEP_CA_IMAGE_REPOSITORY.fullmatch(repository)
+        ):
+            issues.append(
+                "step-ca imageRepository must name a fully qualified registry repository "
+                "without a tag or digest"
+            )
     requirements.extend(
         (
             f"spec.adapters.versions.{key}",
@@ -386,6 +446,10 @@ def validate_config(data: dict[str, Any], *, for_deployment: bool = False) -> Va
         f"spec.addons.certManager.{key}"
         for key in ("disableAutoApproval", "highAvailability", "networkPolicy", "prometheus")
     )
+    boolean_paths.extend(
+        f"spec.addons.{addon}.highAvailability"
+        for addon in ("approverPolicy", "trustManager", "traefik")
+    )
     for dotted in boolean_paths:
         value = _get(data, dotted, missing)
         if value is not missing and not isinstance(value, bool):
@@ -429,17 +493,34 @@ def validate_config(data: dict[str, Any], *, for_deployment: bool = False) -> Va
         result.errors.append("At least one deployment node is required")
     names = [node.get("name") for node in nodes]
     addresses = [node.get("address") for node in nodes]
-    priorities = [
-        node.get("keepalivedPriority")
-        for node in nodes
-        if node.get("keepalivedPriority") is not None
-    ]
     if len(names) != len(set(names)):
         result.errors.append("Node names must be unique")
     if len(addresses) != len(set(addresses)):
         result.errors.append("Node addresses must be unique")
-    if len(priorities) != len(set(priorities)):
-        result.errors.append("Keepalived priorities must be unique")
+
+    readiness = _get(data, "spec.platform.loadBalancer.apiReadiness")
+    if readiness is not None:
+        if (
+            mode != "rke2-ha"
+            or not _get(data, "spec.platform.loadBalancer.enabled", True)
+            or not _get(data, "spec.platform.loadBalancer.colocated", True)
+            or _get(data, "spec.platform.loadBalancer.provider", "haproxy-keepalived") != (
+                "haproxy-keepalived"
+            )
+        ):
+            result.errors.append("API readiness probes require managed co-located RKE2 HAProxy")
+        dns_name = readiness["serverName"]
+        if any(
+            not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+            for label in dns_name.split(".")
+        ) or not re.search("[a-z]", dns_name):
+            result.errors.append("API readiness probe serverName requires a literal DNS SAN")
+        if (
+            set(readiness["clientPEMSHA256"]) != set(names)
+            or len(set(readiness["clientPEMSHA256"].values())) != len(names)
+            or any(not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,45}", name) for name in names)
+        ):
+            result.errors.append("API readiness needs distinct client PEM pins for all nodes")
 
     management_cidrs = _get(data, "spec.platform.network.managementCidrs", []) or []
     ingress_cidrs = _get(data, "spec.platform.network.ingressCidrs", ["0.0.0.0/0"]) or []
@@ -449,11 +530,10 @@ def validate_config(data: dict[str, Any], *, for_deployment: bool = False) -> Va
         result.errors.append("Production managementCidrs must not allow 0.0.0.0/0 or ::/0")
 
     if mode in {"rke2-ha", "k3s-ha"}:
+        host_ips = []
         for node in nodes:
             try:
-                address = ipaddress.ip_address(node["address"])
-                if address.version != 4:
-                    raise ValueError("IPv6 HA is not implemented")
+                host_ips.append(_usable_ha_address(node["address"]))
             except ValueError:
                 result.errors.append(
                     f"HA node {node['name']!r} requires an IPv4 address; "
@@ -476,13 +556,12 @@ def validate_config(data: dict[str, Any], *, for_deployment: bool = False) -> Va
         vip_interface = _get(data, "spec.platform.vip.interface")
         if not vip:
             result.errors.append("HA mode requires a managed or external VIP address")
-        if lb_enabled and lb_colocated and not vip_interface:
-            result.errors.append("Co-located Keepalived requires spec.platform.vip.interface")
+        vip_ip = None
         try:
-            if vip and ipaddress.ip_address(vip).version != 4:
-                raise ValueError("IPv6 HA is not implemented")
+            if vip:
+                vip_ip = _usable_ha_address(vip)
         except ValueError:
-            result.errors.append(f"VIP address must be a valid IPv4 address: {vip!r}")
+            result.errors.append("VIP address must be a usable unicast IPv4 address")
         if vip and vip in addresses:
             result.errors.append("VIP must not be identical to a node address")
 
@@ -509,23 +588,46 @@ def validate_config(data: dict[str, Any], *, for_deployment: bool = False) -> Va
             result.errors.append("Enabled VIP frontend ports must be unique")
 
         if lb_enabled and lb_colocated:
-            api_port = frontend_ports["api"]
-            registration_port = frontend_ports["registration"]
-            if api_port == 6443:
+            for node in nodes:
+                interface = node.get("interface", vip_interface)
+                if (
+                    not isinstance(interface, str)
+                    or not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", interface)
+                    or interface in {".", "..", "lo"}
+                ):
+                    result.errors.append(
+                        "Managed Keepalived requires a literal primary or per-node interface"
+                    )
+                    break
+            priorities = [keepalived_priority(node, index) for index, node in enumerate(nodes)]
+            if len(set(priorities)) != len(priorities) or not all(
+                1 <= priority <= 254 for priority in priorities
+            ):
                 result.errors.append(
-                    "Co-located HAProxy cannot bind VIP port 6443 while the Kubernetes API "
-                    "binds 0.0.0.0:6443; use 8443 or a dedicated load balancer"
+                    "Effective Keepalived priorities must be unique and within 1–254"
                 )
-            if mode == "rke2-ha" and registration_port == 9345:
-                result.errors.append(
-                    "Co-located HAProxy cannot bind VIP port 9345 while RKE2 binds "
-                    "0.0.0.0:9345; use 9346 or a dedicated load balancer"
-                )
-            if mode == "k3s-ha" and registration_port == 6443:
-                result.errors.append(
-                    "Co-located HAProxy cannot bind the K3s registration frontend to 6443; "
-                    "use 9346 or a dedicated load balancer"
-                )
+            prefix = _get(data, "spec.platform.vip.prefixLength", 24)
+            if not 1 <= prefix <= 30:
+                result.errors.append("Managed VIP prefixLength must be between 1 and 30")
+            elif vip_ip is not None:
+                subnet = ipaddress.IPv4Network((vip_ip, prefix), strict=False)
+                if any(
+                    addr not in subnet or addr in (subnet.network_address, subnet.broadcast_address)
+                    for addr in [vip_ip, *host_ips]
+                ):
+                    result.errors.append(
+                        "Managed VIP and server addresses must share a usable subnet"
+                    )
+            reserved = {2379, 2380, 2381, 6443, 10250, 10256, 10257, 10259}
+            if mode == "rke2-ha":
+                reserved.update((9345, 9099))
+            reserved.update(node.get("sshPort", 22) for node in nodes)
+            for port in used:
+                if port in reserved or 30000 <= port <= 32767:
+                    result.errors.append(
+                        f"Co-located HAProxy cannot bind VIP port {port}: conflicts with a "
+                        "host listener or Kubernetes NodePort"
+                    )
 
         manage_firewalld = _get(data, "spec.platform.network.manageFirewalld", True)
         if manage_firewalld:
@@ -620,6 +722,13 @@ def validate_config(data: dict[str, Any], *, for_deployment: bool = False) -> Va
 
     if mode in {"rke2-ha", "k3s-ha", "existing-kubernetes"}:
         cert_manager_enabled = _get(data, "spec.addons.certManager.enabled", False)
+        for addon in ("certManager", "approverPolicy", "trustManager", "traefik"):
+            if _get(data, f"spec.addons.{addon}.enabled", False) and not _get(
+                data, f"spec.addons.{addon}.highAvailability", True
+            ):
+                result.warnings.append(
+                    f"{addon} uses a single replica and has no high-availability guarantee"
+                )
         for slug, addon in {
             "cert-manager": "certManager",
             "trust-manager": "trustManager",
@@ -632,6 +741,17 @@ def validate_config(data: dict[str, Any], *, for_deployment: bool = False) -> Va
             result.warnings.append("Kubernetes mode does not enable cert-manager")
         if _get(data, "spec.addons.approverPolicy.enabled", False) and not cert_manager_enabled:
             result.errors.append("approver-policy requires spec.addons.certManager.enabled")
+        if _get(data, "spec.addons.approverPolicy.enabled", False):
+            version = _get(data, "spec.versions.approverPolicy", "")
+            patched = isinstance(version, str) and re.fullmatch(
+                r"v?(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})",
+                version,
+            )
+            if not patched or tuple(map(int, patched.groups())) < (0, 29, 0):
+                result.errors.append("Enabled approver-policy requires a stable v0.29.0 or later")
+            digest = _get(data, "spec.versions.approverPolicyImageDigest", "")
+            if not isinstance(digest, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
+                result.errors.append("Enabled approver-policy requires its reviewed image digest")
         if _get(data, "spec.addons.trustManager.enabled", False) and not cert_manager_enabled:
             result.errors.append("trust-manager requires spec.addons.certManager.enabled")
         if _get(data, "spec.addons.csiDriver.enabled", False) and not cert_manager_enabled:
@@ -699,8 +819,13 @@ def validate_config(data: dict[str, Any], *, for_deployment: bool = False) -> Va
             continue
         if dotted.endswith("rke2TokenFile") and len(secret) < 16:
             result.errors.append("RKE2 token file must contain at least 16 characters")
-        if dotted.endswith("keepalivedAuthFile") and len(secret) < 8:
-            result.errors.append("Keepalived auth file must contain at least 8 characters")
+        if dotted.endswith("keepalivedAuthFile") and not re.fullmatch(
+            r"[A-Za-z0-9]{8}[A-Za-z0-9_-]*", secret
+        ):
+            result.errors.append(
+                "Keepalived auth file requires at least eight safe ASCII characters "
+                "with an alphanumeric first eight"
+            )
         if dotted.endswith("configSecretFile") and not secret:
             result.errors.append("RKE2 S3 snapshot configuration secret file must not be empty")
 

@@ -237,3 +237,30 @@ dependency reconciliation remain required for enterprise acceptance.
 The upstream [Helm pull contract](https://helm.sh/docs/v3/helm/helm_pull/) and
 [OCI chart documentation](https://helm.sh/docs/v3/topics/registries/) describe
 the repository protocols and distinct manifest/chart-content identities.
+
+### Kubernetes Step CA with pre-provisioned key material
+
+Set `spec.adapters.options.step-ca.existingCA: true` for a release whose CA
+configuration and online intermediate were prepared through an approved key
+custody process. Kubernetes install mode requires Step Certificates chart
+`1.30.1` with its reviewed archive SHA-256 and a reviewed image digest in
+`spec.adapters.versions.step_ca_image`. For a reviewed mirror or custom
+Step CA build, set `spec.adapters.options.step-ca.imageRepository` to the
+fully qualified repository path. The Helm release always uses the pinned
+digest. Verify compatibility with the chart's Step CA runtime contract
+and retain provenance and scan reports for the exact image.
+The installer verifies the original archive, then creates a derived package
+without the bootstrap templates, bootstrap permissions or chart test hook.
+It disables automatic token mounting on the CA workload. Helm installation
+forces existing-secret mode, a single replica and the pinned image, disables
+chart-created key material and ingress, and skips hooks.
+
+Provide reviewed Helm values with `existingSecrets.ca: true` for an encrypted
+intermediate signing key and a protected credential reference. Set
+`existingSecrets.configAsSecret` or `existingSecrets.certsAsSecret` when the
+corresponding pre-provisioned inputs are Kubernetes Secrets. Supply the
+approved public trust chain, CA configuration, online intermediate
+material, password when required, and persistent storage in namespace
+`step-ca` using names rendered by the selected Helm values. Keep the root
+private key in independent custody. Qualify HTTPS with the pinned CA and
+verify actual issuance, persistence and recovery on the target.
